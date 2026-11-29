@@ -191,16 +191,10 @@ local function flush_events(we)
   we.unregister(marker, "test-flush", "marker")
 end
 
--- Run one comparison on demand, with a writer holding the real list lock
--- and only the staged list available.
-local function reconcile_while_locked(c, mode, we)
-  local port = 11111
-  assert(c:add_target(ip, port, nil, true))
-  flush_events(we)
-  assert(c:get_target_status(ip, port) == true)
+-- Start a comparison while a real list lock prevents it from reading the stage.
+local function block_list_read(c, fail_read)
   assert(c:stop())
   assert(c:start())  -- schedule this checker for the next comparison
-
   local shm = c.shm
   local owner = assert(lock:new(c.shm_name))
   assert(owner:lock(c.TARGET_LIST_LOCK))
@@ -216,7 +210,7 @@ local function reconcile_while_locked(c, mode, we)
       if reads == 1 then
         assert(shm:get(key) == nil)
         missing:post()
-      elseif reads == 2 and mode == "read_error" then
+      elseif reads == 2 and fail_read then
         return nil, "injected list read failure"
       end
     end
@@ -226,6 +220,56 @@ local function reconcile_while_locked(c, mode, we)
   local pass = ngx.thread.spawn(healthcheck._reconcile)
   assert(missing:wait(1))
   assert(reads == 1, "the comparison did not wait for the list lock")
+  return owner, function()
+    assert(ngx.thread.wait(pass))
+    assert(reads >= 2, "the comparison never retried the primary under the lock")
+    c.shm = shm
+  end
+end
+
+local function check_version_reset(c, we, port, before_lock)
+  local shm, version_key = c.shm, c.TARGET_VERSION
+  local original = assert(shm:get(version_key))
+  -- A removal from the old epoch has a higher version than the next re-add.
+  assert(shm:set(version_key, original + 100000))
+  assert(c:remove_target(ip, port, ip))
+  flush_events(we)
+  assert(c:get_target_status(ip, port) == nil and c.removed_versions_n == 1)
+
+  -- Only one of the two version samples is missing. The list read fails in
+  -- both cases, so no later successful comparison can erase the old marker.
+  if before_lock then
+    shm:delete(version_key)
+  end
+  local owner, finish = block_list_read(c, true)
+  if before_lock then
+    assert(shm:set(version_key, original + 1))
+  else
+    shm:delete(version_key)
+  end
+  assert(owner:unlock())
+  finish()
+  assert(c.sync_error_logged, "the protected list read did not fail")
+  if not before_lock then
+    assert(shm:safe_add(version_key, original + 1))
+  end
+
+  assert(c:add_target(ip, port, ip, false))
+  flush_events(we)
+  assert(shm:get(version_key) == original + 2)
+  assert(c:get_target_status(ip, port) == false, "old removal marker suppressed the re-add")
+end
+
+local function reconcile_while_locked(c, mode, we)
+  local port = 11111
+  assert(c:add_target(ip, port, nil, true))
+  flush_events(we)
+  assert(c:get_target_status(ip, port) == true)
+  if mode == "version_before_lock" or mode == "version_under_lock" then
+    return check_version_reset(c, we, port, mode == "version_before_lock")
+  end
+  local shm = c.shm
+  local owner, finish = block_list_read(c, mode == "read_error")
   local held = hold_events(we, function()
     assert(c:set_target_status(ip, port, nil, true))
     assert(c:set_target_status(ip, port, nil, false))
@@ -260,9 +304,7 @@ local function reconcile_while_locked(c, mode, we)
     flush_events(we)
     assert(owner:unlock())
   end
-  assert(ngx.thread.wait(pass))
-  assert(reads >= 2, "the comparison never retried the primary under the lock")
-  c.shm = shm
+  finish()
   if mode == "stop" then
     assert(c:get_target_status(ip, port) == false, "comparison changed the stopped checker")
     assert(c:start())

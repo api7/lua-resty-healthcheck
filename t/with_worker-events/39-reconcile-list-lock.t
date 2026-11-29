@@ -94,3 +94,25 @@ GET /t?mode=clear
 ok
 --- no_error_log
 lua entry thread aborted
+
+
+=== TEST 5: a version lost before the list lock allows a re-add even if the list read fails
+--- http_config eval: $::HttpConfig
+--- config eval: $::Config
+--- request
+GET /t?mode=version_before_lock
+--- response_body
+ok
+--- no_error_log
+lua entry thread aborted
+
+
+=== TEST 6: a version lost while waiting for the list lock allows a re-add even if the list read fails
+--- http_config eval: $::HttpConfig
+--- config eval: $::Config
+--- request
+GET /t?mode=version_under_lock
+--- response_body
+ok
+--- no_error_log
+lua entry thread aborted

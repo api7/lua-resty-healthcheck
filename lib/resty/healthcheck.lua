@@ -2347,6 +2347,18 @@ local function sync_targets(self, budget, raw, members, version)
 end
 
 
+local function read_sync_version(self)
+  local version = self.shm:get(self.TARGET_VERSION)
+  if not version then
+    -- A missing version key makes all removal markers unreliable, even if
+    -- the subsequent list read fails.
+    self.removed_versions = nil
+    self.removed_versions_n = nil
+  end
+  return version
+end
+
+
 -- Compares the copy this worker has of the targets of a checker with shm, and
 -- corrects it: targets missing from the copy are added, targets that are no
 -- longer listed are removed, statuses are taken from shm, and `status_ver` is
@@ -2364,13 +2376,13 @@ local function sync_from_shm(self, budget)
   local shm = self.shm
   -- Read the version before the list so the comparison only covers changes
   -- that had already happened when it read membership.
-  local version = shm:get(self.TARGET_VERSION)
+  local version = read_sync_version(self)
   local raw, err = shm:get(self.TARGET_LIST)
   if not raw and not err then
     -- Events can advance this worker's copy while it waits for the list lock.
     -- After the wait, read both values again without yielding between them.
     raw, err = read_locked(self, self.TARGET_LIST_LOCK, function()
-      version = shm:get(self.TARGET_VERSION)
+      version = read_sync_version(self)
       return read_list_under_lock(self, true)
     end)
     if self.stopped and not err then
@@ -2379,11 +2391,6 @@ local function sync_from_shm(self, budget)
   end
   if err then
     return nil, "failed to fetch target_list from shm: " .. err
-  end
-  if not version then
-    -- a missing version key makes all removal markers unreliable
-    self.removed_versions = nil
-    self.removed_versions_n = nil
   end
 
   -- every change writes the list, so a missing list was evicted from a full
