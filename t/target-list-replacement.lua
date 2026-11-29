@@ -179,13 +179,18 @@ local function hold_events(we, fn)
   return held
 end
 
+local function check_event_result(result, err)
+  -- worker-events 0.3.3 returns false without an error for a recursive poll.
+  assert(result ~= nil and not err, err)
+end
+
 local function flush_events(we)
   local seen = false
   local function marker() seen = true end
   we.register(marker, "test-flush", "marker")
-  we.post("test-flush", "marker", true)
+  check_event_result(we.post("test-flush", "marker", true))
   wait_until(function()
-    we.poll()
+    check_event_result(we.poll())
     return seen
   end, "timed out waiting for event delivery")
   we.unregister(marker, "test-flush", "marker")
@@ -277,7 +282,7 @@ local function reconcile_while_locked(c, mode, we)
   assert(#held == 2 and held[2][3].version == held[1][3].version + 1)
   assert(shm:get(c.TARGET_VERSION) == held[2][3].version)
   -- Deliver the newest status while the comparison is still waiting.
-  we.post(unpack(held[2]))
+  check_event_result(we.post(unpack(held[2])))
   flush_events(we)
   if mode == "read_error" or mode == "stop" then
     assert(c:get_target_status(ip, port) == false, "status was delayed behind the list lock")
@@ -300,7 +305,7 @@ local function reconcile_while_locked(c, mode, we)
     assert(#changes == 2 and changes[1][2] == c.events.clear)
     clear_event = changes[1]
     assert(owner:lock(c.TARGET_LIST_LOCK))
-    we.post(unpack(changes[2]))
+    check_event_result(we.post(unpack(changes[2])))
     flush_events(we)
     assert(owner:unlock())
   end
@@ -314,7 +319,7 @@ local function reconcile_while_locked(c, mode, we)
   elseif mode == "clear" then
     assert(c:get_target_status(ip, port) == nil, "comparison changed the cleared checker")
     assert(c:get_target_status(ip, port + 1) == true, "add after clear was lost")
-    we.post(unpack(clear_event))
+    check_event_result(we.post(unpack(clear_event)))
     flush_events(we)
     assert(c:get_target_status(ip, port) == nil, "late clear recreated a target")
     assert(c:get_target_status(ip, port + 1) == true, "late clear erased a newer target")
@@ -324,7 +329,7 @@ local function reconcile_while_locked(c, mode, we)
     assert(c:get_target_status(ip, port) == false, "failed read reversed the delivered status")
   end
   -- A later delivery of the older event must not reverse the new status.
-  we.post(unpack(held[1]))
+  check_event_result(we.post(unpack(held[1])))
   flush_events(we)
   assert(c:get_target_status(ip, port) == false, "late status replaced the newer one")
   if mode == "read_error" then
