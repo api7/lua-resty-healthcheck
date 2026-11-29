@@ -2362,16 +2362,28 @@ local function sync_from_shm(self, budget)
   end
 
   local shm = self.shm
-  -- read first: every change up to this version is in what is read after it
+  -- Read the version before the list so the comparison only covers changes
+  -- that had already happened when it read membership.
   local version = shm:get(self.TARGET_VERSION)
+  local raw, err = shm:get(self.TARGET_LIST)
+  if not raw and not err then
+    -- Events can advance this worker's copy while it waits for the list lock.
+    -- After the wait, read both values again without yielding between them.
+    raw, err = read_locked(self, self.TARGET_LIST_LOCK, function()
+      version = shm:get(self.TARGET_VERSION)
+      return read_list_under_lock(self, true)
+    end)
+    if self.stopped and not err then
+      return false
+    end
+  end
+  if err then
+    return nil, "failed to fetch target_list from shm: " .. err
+  end
   if not version then
     -- a missing version key makes all removal markers unreliable
     self.removed_versions = nil
     self.removed_versions_n = nil
-  end
-  local raw, err = read_target_list(self)
-  if err then
-    return nil, "failed to fetch target_list from shm: " .. err
   end
 
   -- every change writes the list, so a missing list was evicted from a full

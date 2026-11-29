@@ -2,10 +2,10 @@ local healthcheck = require "resty.healthcheck"
 local lock = require "resty.lock"
 local ip = "127.0.0.1"
 
-local function wait_until(predicate)
+local function wait_until(predicate, reason)
   local deadline = ngx.now() + 5
   while not predicate() do
-    assert(ngx.now() < deadline, "timed out waiting for purge")
+    assert(ngx.now() < deadline, reason or "timed out waiting for purge")
     ngx.sleep(0.01)
   end
 end
@@ -166,4 +166,129 @@ local function run(new_checker, op)
   end
 end
 
-return { run = run }
+-- Capture the real events from fn so the test can control their delivery order.
+local function hold_events(we, fn)
+  local post, held = we.post, {}
+  we.post = function(source, event, data)
+    held[#held + 1] = {source, event, data}
+    return true
+  end
+  local ok, err = pcall(fn)
+  we.post = post
+  assert(ok, err)
+  return held
+end
+
+local function flush_events(we)
+  local seen = false
+  local function marker() seen = true end
+  we.register(marker, "test-flush", "marker")
+  we.post("test-flush", "marker", true)
+  wait_until(function()
+    we.poll()
+    return seen
+  end, "timed out waiting for event delivery")
+  we.unregister(marker, "test-flush", "marker")
+end
+
+-- Run one comparison on demand, with a writer holding the real list lock
+-- and only the staged list available.
+local function reconcile_while_locked(c, mode, we)
+  local port = 11111
+  assert(c:add_target(ip, port, nil, true))
+  flush_events(we)
+  assert(c:get_target_status(ip, port) == true)
+  assert(c:stop())
+  assert(c:start())  -- schedule this checker for the next comparison
+
+  local shm = c.shm
+  local owner = assert(lock:new(c.shm_name))
+  assert(owner:lock(c.TARGET_LIST_LOCK))
+  local raw = assert(shm:get(c.TARGET_LIST))
+  assert(shm:safe_add(c.TARGET_LIST_STAGING, raw))
+  shm:delete(c.TARGET_LIST)
+
+  local missing = assert(require("ngx.semaphore").new())
+  local reads = 0
+  c.shm = setmetatable({ get = function(_, key)
+    if key == c.TARGET_LIST then
+      reads = reads + 1
+      if reads == 1 then
+        assert(shm:get(key) == nil)
+        missing:post()
+      elseif reads == 2 and mode == "read_error" then
+        return nil, "injected list read failure"
+      end
+    end
+    return shm:get(key)
+  end }, { __index = shm })
+
+  local pass = ngx.thread.spawn(healthcheck._reconcile)
+  assert(missing:wait(1))
+  assert(reads == 1, "the comparison did not wait for the list lock")
+  local held = hold_events(we, function()
+    assert(c:set_target_status(ip, port, nil, true))
+    assert(c:set_target_status(ip, port, nil, false))
+  end)
+  assert(#held == 2 and held[2][3].version == held[1][3].version + 1)
+  assert(shm:get(c.TARGET_VERSION) == held[2][3].version)
+  -- Deliver the newest status while the comparison is still waiting.
+  we.post(unpack(held[2]))
+  flush_events(we)
+  if mode == "read_error" or mode == "stop" then
+    assert(c:get_target_status(ip, port) == false, "status was delayed behind the list lock")
+  end
+  if mode == "stop" then
+    assert(c:stop())
+    -- A change after stop reaches shm but the stopped checker misses the event.
+    assert(c:set_target_status(ip, port, nil, true))
+    flush_events(we)
+  end
+  assert(owner:unlock())
+  local clear_event
+  if mode == "clear" then
+    -- Run both mutations before the waiter wakes. Hold their broadcasts so
+    -- the add after the clear is delivered ahead of the clear itself.
+    local changes = hold_events(we, function()
+      assert(c:clear())
+      assert(c:add_target(ip, port + 1, nil, true))
+    end)
+    assert(#changes == 2 and changes[1][2] == c.events.clear)
+    clear_event = changes[1]
+    assert(owner:lock(c.TARGET_LIST_LOCK))
+    we.post(unpack(changes[2]))
+    flush_events(we)
+    assert(owner:unlock())
+  end
+  assert(ngx.thread.wait(pass))
+  assert(reads >= 2, "the comparison never retried the primary under the lock")
+  c.shm = shm
+  if mode == "stop" then
+    assert(c:get_target_status(ip, port) == false, "comparison changed the stopped checker")
+    assert(c:start())
+    healthcheck._reconcile()
+    assert(c:get_target_status(ip, port) == true, "restarted checker did not catch up")
+    return
+  elseif mode == "clear" then
+    assert(c:get_target_status(ip, port) == nil, "comparison changed the cleared checker")
+    assert(c:get_target_status(ip, port + 1) == true, "add after clear was lost")
+    we.post(unpack(clear_event))
+    flush_events(we)
+    assert(c:get_target_status(ip, port) == nil, "late clear recreated a target")
+    assert(c:get_target_status(ip, port + 1) == true, "late clear erased a newer target")
+    return
+  elseif mode == "read_error" then
+    assert(c.sync_error_logged, "the list read error was not reported")
+    assert(c:get_target_status(ip, port) == false, "failed read reversed the delivered status")
+  end
+  -- A later delivery of the older event must not reverse the new status.
+  we.post(unpack(held[1]))
+  flush_events(we)
+  assert(c:get_target_status(ip, port) == false, "late status replaced the newer one")
+  if mode == "read_error" then
+    healthcheck._reconcile()
+    assert(not c.sync_error_logged, "failed comparison was not retried")
+  end
+end
+
+return { run = run, reconcile_while_locked = reconcile_while_locked }
