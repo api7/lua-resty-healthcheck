@@ -76,7 +76,10 @@ This library supports performing active and passive health checks on arbitrary h
 Control of the library happens via its programmatic API. Consumption of its events
 happens via the [lua-resty-worker-events](https://github.com/Kong/lua-resty-worker-events) library.
 
-Targets are added using `checker:add_target(host, port)`.
+Targets are added using `checker:add_target(host, port)` or reconciled in one
+locked batch with `checker:set_targets(targets)`. Active and passive check
+settings on a running checker can be updated in place with
+`checker:update_checks(checks)` while keeping accumulated target statuses.
 Changes in status ("healthy" or "unhealthy") are broadcasted via worker-events.
 
 Active checks are executed in the background based on the specified timer intervals.

@@ -1,0 +1,51 @@
+use Test::Nginx::Socket::Lua;
+use Cwd qw(cwd);
+
+workers(2);
+master_on();
+
+plan tests => repeat_each() * blocks() * 3;
+
+my $pwd = cwd();
+
+our $HttpConfig = qq{
+    lua_package_path "$pwd/lib/?.lua;$pwd/?.lua;;";
+    lua_shared_dict test_shm 1m;
+    lua_shared_dict test_sync 128k;
+    lua_shared_dict my_worker_events 2m;
+
+    init_worker_by_lua_block {
+        local we = require "resty.worker.events"
+        assert(we.configure({ shm = "my_worker_events", interval = 0.05 }))
+        require("t.declarative-multi-worker").run_worker(we, "resty.worker.events")
+    }
+};
+
+run_tests();
+
+__DATA__
+
+=== TEST 1: second worker skips redundant set_targets writes and preserves probed unhealthy status
+--- http_config eval: $::HttpConfig
+--- config
+    location = /t {
+        content_by_lua_block {
+            local sync = ngx.shared.test_sync
+            local deadline = ngx.now() + 8
+            while not (sync:get("done:0") and sync:get("done:1")) do
+                assert(not sync:get("error"), sync:get("error"))
+                ngx.update_time()
+                assert(ngx.now() < deadline, "workers did not finish")
+                ngx.sleep(0.02)
+            end
+            assert(assert(sync:get("pid:0")) ~= assert(sync:get("pid:1")))
+            ngx.say("multi-worker declarative sync ok")
+        }
+    }
+--- request
+GET /t
+--- response_body
+multi-worker declarative sync ok
+--- timeout: 10
+--- no_error_log
+lua entry thread aborted
