@@ -4,7 +4,7 @@ use Cwd qw(cwd);
 workers(2);
 master_on();
 
-plan tests => repeat_each() * blocks() * 3;
+plan tests => repeat_each() * blocks() * 4;
 
 my $pwd = cwd();
 $ENV{TEST_NGINX_SERVROOT} = server_root();
@@ -65,3 +65,4 @@ multi-worker declarative sync ok
 --- timeout: 10
 --- no_error_log
 lua entry thread aborted
+trying to remove an unknown target

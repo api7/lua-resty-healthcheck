@@ -153,8 +153,9 @@ whose versions it covers and preserves newer targets. At most 1,000 such
 markers are kept per checker; beyond that, another comparison is scheduled and
 older history follows the limits below.
 
-The data of an event has three more fields for this: `version`,
-`shm_version` and `shm`. Events without them, from workers that still run an
+The data of an event has additional internal fields for synchronization:
+`version`, `shm_version`, `shm`, and (when adding or reconciling a target)
+`hostheader_marker`. Events without them, from workers that still run an
 older version of this library during a reload, are applied as before.
 
 ## Sizing the shm

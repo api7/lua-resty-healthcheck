@@ -23,6 +23,14 @@ our $HttpConfig = qq{
                 return ngx.exit(200)
             }
         }
+        location = /probe-empty-hdr {
+            content_by_lua_block {
+                if ngx.req.get_headers()["X-Check"] ~= nil then
+                    return ngx.exit(500)
+                end
+                return ngx.exit(200)
+            }
+        }
     }
 
     server {
@@ -68,6 +76,10 @@ our $HttpConfig = qq{
 our $Config = q{
     location ~ ^/test/(.*)$ {
         content_by_lua_block {
+            if ngx.var.uri == "/test/cjson_fallback" then
+                package.loaded["string.buffer"] = nil
+                package.preload["string.buffer"] = function() error("string.buffer unavailable") end
+            end
             local we = require "resty.worker.events"
             require("t.declarative-sync").run(new_checker, we, ngx.var.uri:sub(7))
         }
@@ -144,3 +156,14 @@ update_checks ok
 --- no_error_log
 lua entry thread aborted
 --- timeout: 10
+
+
+=== TEST 7: set_targets works with cjson.safe fallback including empty lists and invalid metadata
+--- http_config eval: $::HttpConfig
+--- config eval: $::Config
+--- request
+GET /test/cjson_fallback
+--- response_body
+cjson fallback ok
+--- no_error_log
+lua entry thread aborted

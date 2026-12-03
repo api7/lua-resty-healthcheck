@@ -27,6 +27,25 @@ local function run_worker(we, events_module)
     end, phase)
   end
 
+  local function count_writes(c, fn)
+    local real = c.shm
+    local writes = 0
+    c.shm = setmetatable({}, {
+      __index = function(_, method)
+        return function(_, key, ...)
+          if method == "set" or method == "safe_set" or method == "safe_add" or method == "delete" then
+            writes = writes + 1
+          end
+          return real[method](real, key, ...)
+        end
+      end,
+    })
+    local ok, err = fn()
+    c.shm = real
+    assert(ok, err)
+    return writes
+  end
+
   assert(ngx.timer.at(0, function()
     local ok, err = pcall(function()
       assert(sync:set("pid:" .. wid, ngx.worker.pid()))
@@ -87,20 +106,9 @@ local function run_worker(we, events_module)
           return sync:get("v2_probed")
         end, "worker 0 v2 probe")
 
-        local real = c.shm
-        local writes = 0
-        c.shm = setmetatable({}, {
-          __index = function(_, method)
-            return function(_, key, ...)
-              if method == "set" or method == "safe_set" or method == "safe_add" or method == "delete" then
-                writes = writes + 1
-              end
-              return real[method](real, key, ...)
-            end
-          end,
-        })
-        assert(c:set_targets(v2_targets))
-        c.shm = real
+        local writes = count_writes(c, function()
+          return c:set_targets(v2_targets)
+        end)
         assert(writes == 0, "expected idempotent no-op on worker 1, got writes=" .. writes)
         assert(sync:set("w1_reconciled", true))
       end
@@ -111,7 +119,56 @@ local function run_worker(we, events_module)
            and c:get_target_status(ip, 11111) == false
            and c:get_target_status(ip, 22222) == false
            and c:get_target_status(ip, 33333) == true
-      end, "final convergence")
+      end, "v2 convergence")
+      arrive("v2_done")
+
+      -- Evict TARGET_LIST and let worker 1 recover it: worker 1 must already
+      -- know 11111's hostheader is "new.local" and preserve its false status.
+      if wid == 0 then
+        ngx.shared.test_shm:delete(c.TARGET_LIST)
+        assert(sync:set("list_evicted", true))
+      else
+        wait_for(function()
+          return sync:get("list_evicted")
+        end, "list eviction")
+        assert(c:set_targets(v2_targets))
+        assert(c:get_target_status(ip, 11111) == false,
+               "worker 1 reset 11111 status after list eviction due to stale hostheader")
+        assert(sync:set("list_restored", true))
+      end
+      wait_for(function()
+        return sync:get("list_restored")
+      end, "list restored")
+      arrive("eviction_checked")
+
+      -- Worker 0 removes 33333; worker 1 calls set_targets BEFORE polling
+      -- events and must retire 33333 locally with zero shm writes or warnings.
+      local v3_targets = {
+        { ip = ip, port = 11111, is_healthy = true, hostheader = "new.local" },
+        { ip = ip, port = 22222, is_healthy = true },
+      }
+      if wid == 0 then
+        assert(c:set_targets(v3_targets))
+        assert(sync:set("v3_written", true))
+      else
+        while not sync:get("v3_written") do
+          ngx.sleep(0.002)
+        end
+        local writes = count_writes(c, function()
+          return c:set_targets(v3_targets)
+        end)
+        assert(writes == 0, "expected zero shm writes on worker 1 removal, got writes=" .. writes)
+        assert(c:get_target_status(ip, 33333) == nil, "worker 1 did not retire 33333")
+        assert(sync:set("v3_w1_done", true))
+      end
+
+      wait_for(function()
+        we.poll()
+        return sync:get("v3_w1_done")
+           and c:get_target_status(ip, 11111) == false
+           and c:get_target_status(ip, 22222) == false
+           and c:get_target_status(ip, 33333) == nil
+      end, "v3 convergence")
 
       assert(sync:set("done:" .. wid, true))
     end)

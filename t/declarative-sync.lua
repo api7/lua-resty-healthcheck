@@ -1,5 +1,6 @@
 local healthcheck = require "resty.healthcheck"
 local lock = require "resty.lock"
+local nkeys = require "table.nkeys"
 local ip = "127.0.0.1"
 
 local function wait_until(predicate, reason, timeout)
@@ -26,10 +27,13 @@ local function wrap_shm_stats(checker, fail_mode)
   local real = checker.shm
   local primary, staged = checker.TARGET_LIST, checker.TARGET_LIST_STAGING
   local huge = string.rep("x", ngx.shared.test_shm:capacity() + 1)
-  local stats = { main_writes = 0, stage_writes = 0 }
+  local stats = { main_writes = 0, stage_writes = 0, any_writes = 0 }
   checker.shm = setmetatable({}, {
     __index = function(_, method)
       return function(_, key, ...)
+        if method == "set" or method == "safe_set" or method == "safe_add" or method == "delete" then
+          stats.any_writes = stats.any_writes + 1
+        end
         if key == staged and method == "safe_set" then
           stats.stage_writes = stats.stage_writes + 1
           if fail_mode == "stage" then
@@ -71,23 +75,27 @@ local function run(new_checker, we, op)
     assert(events == 2)
     assert(c:get_target_status(ip, 11111, "a.local") == false)
     assert(c:get_target_status(ip, 22222, "b.local") == true)
+    assert(nkeys(c.target_hostheaders) == 2)
 
     -- Identical desired set performs zero writes and emits zero events.
+    local writes_before = stats.any_writes
     assert(c:set_targets({
       { ip = ip, port = 11111, hostname = "a.local", is_healthy = true, hostheader = "h.local", meta = { rack = 1 } },
       { ip = ip, port = 22222, hostname = "b.local", is_healthy = true, meta = { rack = 2 } },
     }))
     flush_events(we)
-    assert(stats.main_writes == 1 and stats.stage_writes == 0 and events == 2)
+    assert(stats.any_writes == writes_before and events == 2)
     assert(c:get_target_status(ip, 11111, "a.local") == false)
 
-    -- Evicting a state key bypasses the fast path and backfills from worker state.
+    -- Evicting a state key bypasses the fast path and backfills from worker state
+    -- without rewriting the unchanged target list.
     raw:delete(c.TARGET_STATE .. ":" .. ip .. ":11111:a.local")
     assert(c:set_targets({
       { ip = ip, port = 11111, hostname = "a.local", is_healthy = true, hostheader = "h.local", meta = { rack = 1 } },
       { ip = ip, port = 22222, hostname = "b.local", is_healthy = true, meta = { rack = 2 } },
     }))
     flush_events(we)
+    assert(stats.main_writes == 1)
     assert(raw:get(c.TARGET_STATE .. ":" .. ip .. ":11111:a.local") == 2)
 
     -- Marking for delayed_clear and re-applying set_targets clears purge_time
@@ -99,7 +107,29 @@ local function run(new_checker, we, op)
     }))
     local list = assert(healthcheck.get_target_list("testing", "test_shm"))
     assert(#list == 2 and list[1].purge_time == nil and list[2].purge_time == nil)
-    ngx.say("ok writes=", stats.main_writes, " a=", tostring(c:get_target_status(ip, 11111, "a.local")))
+    local recorded_main_writes = stats.main_writes
+    local recorded_a = c:get_target_status(ip, 11111, "a.local")
+
+    -- Changing metadata or order rewrites target_list while preserving unhealthy state.
+    assert(c:set_targets({
+      { ip = ip, port = 22222, hostname = "b.local", is_healthy = true, meta = { rack = 2 } },
+      { ip = ip, port = 11111, hostname = "a.local", is_healthy = true, hostheader = "h.local", meta = { rack = 3 } },
+    }))
+    list = assert(healthcheck.get_target_list("testing", "test_shm"))
+    assert(list[1].port == 22222 and list[2].port == 11111 and list[2].meta.rack == 3)
+    assert(c:get_target_status(ip, 11111, "a.local") == false)
+
+    -- Reconciling to an empty target list removes everything and prunes hostheaders;
+    -- a second empty call is an idempotent zero-write no-op.
+    assert(c:set_targets({}))
+    flush_events(we)
+    assert(c:get_target_status(ip, 11111, "a.local") == nil)
+    assert(nkeys(c.target_hostheaders) == 0)
+    writes_before = stats.any_writes
+    assert(c:set_targets({}))
+    assert(stats.any_writes == writes_before)
+
+    ngx.say("ok writes=", recorded_main_writes, " a=", tostring(recorded_a))
     return
   end
 
@@ -107,15 +137,30 @@ local function run(new_checker, we, op)
     local c = new_checker()
     assert(c:set_targets({
       { ip = ip, port = 11111, is_healthy = false, hostheader = "old.local" },
+      { ip = ip, port = 55555, is_healthy = false, hostheader = "old2.local" },
       { ip = ip, port = 22222, is_healthy = false, hostheader = "keep.local" },
-      { ip = ip, port = 33333, is_healthy = true },
+      { ip = ip, port = 33333, is_healthy = true, hostheader = "gone.local" },
     }))
-    assert(c:report_tcp_failure(ip, 11111, ip, "connect", "passive"))
     flush_events(we)
+
+    -- Report one passive success on unhealthy 11111 (1/5 -> mostly_unhealthy)
+    -- so TARGET_COUNTER is actually populated before hostheader changes.
+    assert(c:report_success(ip, 11111, ip, "passive"))
+    flush_events(we)
+    local ctr_key_11111 = c.TARGET_COUNTER .. ":" .. ip .. ":11111:" .. ip
+    assert(raw:get(ctr_key_11111) ~= nil, "precondition failed: counter was not created")
+
+    local seen_events = {}
+    we.register(function(target, ev)
+      if type(target) == "table" and target.port then
+        seen_events[#seen_events + 1] = ev .. ":" .. tostring(target.port)
+      end
+    end, c.EVENT_SOURCE)
 
     local stats = wrap_shm_stats(c)
     assert(c:set_targets({
       { ip = ip, port = 11111, is_healthy = true, hostheader = "new.local" },
+      { ip = ip, port = 55555, is_healthy = false, hostheader = "new2.local" },
       { ip = ip, port = 22222, is_healthy = true, hostheader = "keep.local" },
       { ip = ip, port = 44444, is_healthy = true },
     }))
@@ -123,14 +168,22 @@ local function run(new_checker, we, op)
 
     assert(stats.stage_writes == 1 and stats.main_writes == 1)
     assert(c:get_target_status(ip, 11111) == true, "changed hostheader did not reset status")
-    assert(raw:get(c.TARGET_COUNTER .. ":" .. ip .. ":11111:" .. ip) == nil)
+    assert(raw:get(ctr_key_11111) == nil, "changed hostheader did not clear counter")
+    assert(c:get_target_status(ip, 55555) == false, "changed hostheader with is_healthy=false lost status")
     assert(c:get_target_status(ip, 22222) == false, "unchanged hostheader lost unhealthy status")
     assert(c:get_target_status(ip, 33333) == nil)
     assert(raw:get(c.TARGET_STATE .. ":" .. ip .. ":33333:" .. ip) == nil)
     assert(c:get_target_status(ip, 44444) == true)
+    assert(nkeys(c.target_hostheaders) == 4)
+    assert(c.target_hostheaders[c.TARGET_STATE .. ":" .. ip .. ":33333:" .. ip] == nil)
+
+    for _, item in ipairs(seen_events) do
+      assert(item ~= "remove:11111" and item ~= "remove:55555",
+             "unexpected spurious remove event on hostheader update: " .. item)
+    end
 
     local list = assert(healthcheck.get_target_list("testing", "test_shm"))
-    assert(#list == 3 and list[1].hostheader == "new.local" and list[2].hostheader == "keep.local")
+    assert(#list == 4 and list[1].hostheader == "new.local" and list[2].hostheader == "new2.local")
     ngx.say("mixed ok")
     return
   end
@@ -144,6 +197,24 @@ local function run(new_checker, we, op)
     raw:set(c.TARGET_COUNTER .. ":" .. ip .. ":11111:" .. ip, 256)
     flush_events(we)
     local before = assert(raw:get(c.TARGET_LIST))
+
+    -- Input validation rejects malformed targets before touching shm.
+    local bad_inputs = {
+      "not-a-table",
+      { "not-an-entry-table" },
+      { { ip = ip, port = 11111, hostname = 123 } },
+      { { ip = ip, port = 11111, hostname = ngx.null } },
+      { { ip = ip, port = 11111, hostheader = 123 } },
+      { { ip = ip, port = 11111, hostheader = true } },
+      { { ip = ip, port = 11111, hostheader = ngx.null } },
+      { { ip = ip, port = 11111, is_healthy = "yes" } },
+      { { ip = ip, port = 11111, is_healthy = ngx.null } },
+    }
+    for _, bad in ipairs(bad_inputs) do
+      local pok = pcall(c.set_targets, c, bad)
+      assert(not pok, "expected invalid set_targets input to fail")
+    end
+    assert(raw:get(c.TARGET_LIST) == before)
 
     wrap_shm_stats(c, "stage")
     local ok, err = c:set_targets({
@@ -218,6 +289,24 @@ local function run(new_checker, we, op)
     flush_events(we)
     assert(c:get_target_status(ip, 33333) == true)
     assert(raw:get(c.TARGET_STATE .. ":" .. ip .. ":33333:" .. ip) == 1)
+
+    -- Evict TARGET_LIST while all state keys stay intact; a peer initialized
+    -- during eviction must see TARGET_VERSION advance when c restores the list.
+    raw:delete(c.TARGET_LIST)
+    local peer = new_checker()
+    assert(peer:get_target_status(ip, 22222) == nil)
+    local ver_before = assert(raw:get(c.TARGET_VERSION))
+    assert(c:set_targets({
+      { ip = ip, port = 11111, is_healthy = true },
+      { ip = ip, port = 22222, is_healthy = true },
+      { ip = ip, port = 33333, is_healthy = true },
+      { ip = ip, port = 44444, is_healthy = true },
+    }))
+    assert(raw:get(c.TARGET_VERSION) > ver_before, "restoring evicted list did not bump version")
+    ngx.sleep(0.01)
+    healthcheck._reconcile()
+    assert(peer:get_target_status(ip, 22222) == false, "peer did not reconcile restored list")
+
     ngx.say("evicted recovery ok")
     return
   end
@@ -228,6 +317,7 @@ local function run(new_checker, we, op)
       { ip = ip, port = 11111, is_healthy = true },
       { ip = ip, port = 22222, is_healthy = true },
     }))
+    flush_events(we)
     assert(c:report_tcp_failure(ip, 11111, ip, "connect", "passive"))
     flush_events(we)
 
@@ -280,6 +370,27 @@ local function run(new_checker, we, op)
     }))
     flush_events(we)
 
+    -- Invalid update_checks inputs raise structured errors and leave checks intact.
+    for _, bad in ipairs({ "not-a-table", { active = "bad" }, { active = { timeout = -1 } } }) do
+      local pok = pcall(c.update_checks, c, bad)
+      assert(not pok, "expected invalid update_checks input to fail")
+    end
+    assert(c.checks.active.http_path == "/probe-old")
+
+    -- Preserve last_run across active interval updates so probe cadence is not reset.
+    c.checks.active.healthy.last_run = 12345
+    assert(c:update_checks({
+      active = {
+        type = "http",
+        http_path = "/probe-old",
+        healthy = { interval = 30, http_statuses = { 200 }, successes = 1 },
+        unhealthy = { interval = 60, http_statuses = { 500 }, http_failures = 1 },
+      },
+    }))
+    assert(c.checks.active.healthy.last_run == 12345)
+    c.checks.active.healthy.last_run = 0
+    c.checks.active.unhealthy.last_run = 0
+
     -- Switch to a fast interval, a new path, and a new header in place.
     -- 2129 returns 503 on /probe-new (now configured in unhealthy.http_statuses),
     -- while 2130 stays preserved until probed and recovers on 204 (newly healthy).
@@ -291,12 +402,36 @@ local function run(new_checker, we, op)
         healthy = { interval = 0.1, http_statuses = { 204 }, successes = 1 },
         unhealthy = { interval = 0.1, http_statuses = { 503 }, http_failures = 1 },
       },
+      passive = {
+        type = "http",
+        unhealthy = { http_statuses = { 418 }, http_failures = 1 },
+      },
     }))
     wait_until(function()
       we.poll()
       return c:get_target_status(ip, 2129) == false
          and c:get_target_status(ip, 2130) == true
     end, "updated active checks did not take effect")
+
+    -- Updated passive checks also take effect in place.
+    assert(c:report_http_status(ip, 2130, ip, 418, "passive"))
+    flush_events(we)
+    assert(c:get_target_status(ip, 2130) == false, "updated passive checks did not take effect")
+
+    -- Clearing custom req_headers with {} probes cleanly without nil formatting errors.
+    assert(c:update_checks({
+      active = {
+        type = "http",
+        http_path = "/probe-empty-hdr",
+        req_headers = {},
+        healthy = { interval = 0.1, http_statuses = { 200 }, successes = 1 },
+        unhealthy = { interval = 0.1, http_statuses = { 500 }, http_failures = 1 },
+      },
+    }))
+    wait_until(function()
+      we.poll()
+      return c:get_target_status(ip, 2129) == true
+    end, "empty req_headers probe did not recover 2129")
 
     -- Disabling active intervals releases the periodic lock.
     assert(c:update_checks({
@@ -321,6 +456,36 @@ local function run(new_checker, we, op)
     assert(c:start())
     assert(c.checks.active.healthy.active and c.checks.active.unhealthy.active)
     ngx.say("update_checks ok")
+    return
+  end
+
+  if op == "cjson_fallback" then
+    local c = new_checker()
+    local stats = wrap_shm_stats(c)
+    assert(c:set_targets({
+      { ip = ip, port = 11111, is_healthy = false, meta = { env = "blue" } },
+    }))
+    flush_events(we)
+    assert(c:get_target_status(ip, 11111) == false)
+    local writes_before = stats.any_writes
+    assert(c:set_targets({
+      { ip = ip, port = 11111, is_healthy = true, meta = { env = "blue" } },
+    }))
+    assert(stats.any_writes == writes_before)
+
+    local ok, err = c:set_targets({
+      { ip = ip, port = 11111, is_healthy = true, meta = { bad = function() end } },
+    })
+    assert(not ok and err:find("failed to store target_list in shm: ", 1, true) == 1)
+    assert(c:get_target_status(ip, 11111) == false)
+
+    assert(c:set_targets({}))
+    flush_events(we)
+    assert(c:get_target_status(ip, 11111) == nil)
+    writes_before = stats.any_writes
+    assert(c:set_targets({}))
+    assert(stats.any_writes == writes_before)
+    ngx.say("cjson fallback ok")
     return
   end
 end
