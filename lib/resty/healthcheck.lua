@@ -557,15 +557,16 @@ end
 local deepcopy
 do
     local function _deepcopy(orig, copied)
-        -- prevent infinite loop when a field refers its parent
-        copied[orig] = true
-        -- If the array-like table contains nil in the middle,
-        -- the len might be smaller than the expected.
-        -- But it doesn't affect the correctness.
+        local seen = copied[orig]
+        if seen then
+            return seen
+        end
         local len = #orig
-        local copy = table.new(len, table.nkeys(orig) - len)
+        local nhash = nkeys(orig) - len
+        local copy = new_tab(len, nhash > 0 and nhash or 0)
+        copied[orig] = copy
         for orig_key, orig_value in pairs(orig) do
-            if type(orig_value) == "table" and not copied[orig_value] then
+            if type(orig_value) == "table" then
                 copy[orig_key] = _deepcopy(orig_value, copied)
             else
                 copy[orig_key] = orig_value
@@ -580,18 +581,11 @@ do
         return copy
     end
 
-
-    local copied_recorder = {}
-
     function deepcopy(orig)
-        local orig_type = type(orig)
-        if orig_type ~= 'table' then
+        if type(orig) ~= "table" then
             return orig
         end
-
-        local res = _deepcopy(orig, copied_recorder)
-        table.clear(copied_recorder)
-        return res
+        return _deepcopy(orig, {})
     end
 end
 
@@ -1009,8 +1003,13 @@ function checker:set_targets(targets)
     assert(targets[i] ~= nil, "targets must be a dense array")
   end
 
+  local function tuple_key(ip, port, hostname)
+    return string_format("%d:%s:%d:%d:%s", #ip, ip, port, #hostname, hostname)
+  end
+
   local desired = new_tab(target_count, 0)
   local desired_by_id = new_tab(0, target_count)
+  local desired_by_tuple = new_tab(0, target_count)
   for _, entry in ipairs(targets) do
     assert(type(entry) == "table", "each target must be a table")
     assert(type(entry.ip) == "string" and #entry.ip > 0
@@ -1034,10 +1033,10 @@ function checker:set_targets(targets)
     local is_healthy = entry.is_healthy == nil and true or entry.is_healthy
     local hostheader = entry.hostheader or nil
     local state_key = key_for(self.TARGET_STATE, ip, port, hostname)
+    local tkey = tuple_key(ip, port, hostname)
     local existing_item = desired_by_id[state_key]
     if existing_item then
-      assert(existing_item.ip == ip and existing_item.port == port
-             and existing_item.hostname == hostname,
+      assert(existing_item.tuple_key == tkey,
              "target collides with existing target storage key")
     else
       local item = {
@@ -1049,9 +1048,11 @@ function checker:set_targets(targets)
         internal_health = is_healthy and "healthy" or "unhealthy",
         state_key = state_key,
         counter_key = key_for(self.TARGET_COUNTER, ip, port, hostname),
+        tuple_key = tkey,
       }
       desired[#desired + 1] = item
       desired_by_id[state_key] = item
+      desired_by_tuple[tkey] = item
     end
   end
 
@@ -1108,6 +1109,45 @@ function checker:set_targets(targets)
       next_headers[want.state_key] = want.hostheader or false
     end
     self.target_hostheaders = next_headers
+    self.hostheaders_gen = (self.hostheaders_gen or 0) + 1
+  end
+
+  local function scan_queued_header(hdr, queue, from, want)
+    if not queue then
+      return hdr
+    end
+    for qi = from, #queue, 2 do
+      local ev, data = queue[qi], queue[qi + 1]
+      if not (data and data.shm and data.shm ~= self.shm_name) then
+        if ev == self.events.clear then
+          hdr = nil
+        elseif data and data.ip == want.ip and data.port == want.port
+               and (data.hostname or data.ip) == want.hostname
+        then
+          if ev == self.events.remove then
+            hdr = nil
+          elseif data.hostheader_marker ~= nil then
+            hdr = data.hostheader_marker
+          end
+        end
+      end
+    end
+    return hdr
+  end
+
+  local function effective_recorded_header(recorded_hdr, want)
+    if self.event_queue_overflow then
+      return nil
+    end
+    local hdr = recorded_hdr
+    if self.event_draining and self.event_draining_queue then
+      hdr = scan_queued_header(hdr, self.event_draining_queue,
+                               self.event_draining_idx or 1, want)
+    end
+    if self.event_queue then
+      hdr = scan_queued_header(hdr, self.event_queue, 1, want)
+    end
+    return hdr
   end
 
   return locking_target_list_sync(self, function(target_list, source)
@@ -1136,7 +1176,7 @@ function checker:set_targets(targets)
         local has_unlisted_local = false
         for i = 1, #local_targets do
           local t = local_targets[i]
-          if not desired_by_id[key_for(self.TARGET_STATE, t.ip, t.port, t.hostname or t.ip)] then
+          if not desired_by_tuple[tuple_key(t.ip, t.port, t.hostname or t.ip)] then
             has_unlisted_local = true
             break
           end
@@ -1148,24 +1188,33 @@ function checker:set_targets(targets)
       end
     end
 
-    local current_by_id = new_tab(0, #target_list)
+    local current_by_tuple = new_tab(0, #target_list)
+    local colliding_removed_ids = {}
     local to_remove = {}
-    local removed_ids = {}
+    local removed_tuples = {}
     for _, t in ipairs(target_list) do
       local hostname = t.hostname or t.ip
+      local tkey = tuple_key(t.ip, t.port, hostname)
       local id = key_for(self.TARGET_STATE, t.ip, t.port, hostname)
-      current_by_id[id] = t
-      if not desired_by_id[id] and not removed_ids[id] then
-        removed_ids[id] = true
+      current_by_tuple[tkey] = t
+      if not desired_by_tuple[tkey] and not removed_tuples[tkey] then
+        removed_tuples[tkey] = true
+        if desired_by_id[id] then
+          colliding_removed_ids[id] = true
+        end
         to_remove[#to_remove + 1] = { ip = t.ip, port = t.port, hostname = hostname, id = id }
       end
     end
     for i = 1, #local_targets do
       local t = local_targets[i]
       local hostname = t.hostname or t.ip
+      local tkey = tuple_key(t.ip, t.port, hostname)
       local id = key_for(self.TARGET_STATE, t.ip, t.port, hostname)
-      if not desired_by_id[id] and not removed_ids[id] then
-        removed_ids[id] = true
+      if not desired_by_tuple[tkey] and not removed_tuples[tkey] then
+        removed_tuples[tkey] = true
+        if desired_by_id[id] then
+          colliding_removed_ids[id] = true
+        end
         to_remove[#to_remove + 1] = {
           ip = t.ip, port = t.port, hostname = hostname, id = id, local_only = true,
         }
@@ -1199,32 +1248,71 @@ function checker:set_targets(targets)
     local counters_to_clear = {}
     local pending_events = {}
     local known_headers = self.target_hostheaders
+    local keep_flags = new_tab(#desired, 0)
+    local recorded_hdrs = new_tab(#desired, 0)
+    local survivor_saved = source == nil and {} or nil
 
     for i = 1, #desired do
       local want = desired[i]
-      local existing = current_by_id[want.state_key]
+      local existing = current_by_tuple[want.tuple_key]
       local local_known = get_target(self, want.ip, want.port, want.hostname)
       local recorded_hdr = known_headers and known_headers[want.state_key]
       local want_hdr_marker = want.hostheader or false
 
       local keep_state = false
-      if existing then
-        keep_state = (existing.hostheader or nil) == want.hostheader
-      elseif source == nil and local_known then
-        -- When peer events are queued during an interrupted sync pass, the
-        -- local hostheader map may be stale relative to committed shm state.
-        keep_state = (self.syncing or self.event_draining or self.event_queue ~= nil
-                      or self.event_queue_overflow)
-                     or recorded_hdr == nil or recorded_hdr == want_hdr_marker
+      if not colliding_removed_ids[want.state_key] then
+        if existing then
+          keep_state = (existing.hostheader or nil) == want.hostheader
+        elseif source == nil and local_known then
+          local effective_hdr = effective_recorded_header(recorded_hdr, want)
+          keep_state = effective_hdr == nil or effective_hdr == want_hdr_marker
+        end
       end
+      keep_flags[i] = keep_state
+      recorded_hdrs[i] = recorded_hdr
 
-      if keep_state then
+      if keep_state and source == nil then
+        local existing_shm_state = self.shm:get(want.state_key)
+        if existing_shm_state ~= nil then
+          survivor_saved[want.state_key] = true
+          undo_states[#undo_states + 1] = {
+            key = want.state_key, old = existing_shm_state, survivor = true,
+          }
+        end
+      end
+    end
+    if source == nil then
+      for i = 1, #to_remove do
+        local rem = to_remove[i]
+        if not desired_by_id[rem.id] then
+          local existing_shm_state = self.shm:get(rem.id)
+          if existing_shm_state ~= nil then
+            survivor_saved[rem.id] = true
+            undo_states[#undo_states + 1] = {
+              key = rem.id, old = existing_shm_state, survivor = true,
+            }
+          end
+        end
+      end
+    end
+
+    for i = 1, #desired do
+      local want = desired[i]
+      local local_known = get_target(self, want.ip, want.port, want.hostname)
+      local recorded_hdr = recorded_hdrs[i]
+      local want_hdr_marker = want.hostheader or false
+
+      if keep_flags[i] then
         local existing_shm_state = self.shm:get(want.state_key)
         if existing_shm_state == nil then
-          local fill_health = (local_known and local_known.internal_health) or want.internal_health
+          local can_use_local = local_known
+                                and (recorded_hdr == nil or recorded_hdr == want_hdr_marker)
+          local fill_health = (can_use_local and local_known.internal_health) or want.internal_health
           local ok, err = self.shm:safe_add(want.state_key, INTERNAL_STATES[fill_health])
           if ok then
-            undo_states[#undo_states + 1] = { key = want.state_key, old = nil }
+            if not (survivor_saved and survivor_saved[want.state_key]) then
+              undo_states[#undo_states + 1] = { key = want.state_key, old = nil }
+            end
             pending_events[#pending_events + 1] = {
               event = self.events[fill_health],
               ip = want.ip, port = want.port, hostname = want.hostname,
@@ -1235,19 +1323,10 @@ function checker:set_targets(targets)
             return nil, "failed to set initial health status in shm: " .. err
                         .. (rb_ok and "" or "; rollback incomplete")
           end
-        elseif source == nil then
-          undo_states[#undo_states + 1] = {
-            key = want.state_key, old = existing_shm_state, survivor = true,
-          }
         end
       else
         local old_state = self.shm:get(want.state_key)
-        local ok, err
-        if source or existing then
-          ok, err = self.shm:safe_set(want.state_key, INTERNAL_STATES[want.internal_health])
-        else
-          ok, err = self.shm:set(want.state_key, INTERNAL_STATES[want.internal_health])
-        end
+        local ok, err = self.shm:safe_set(want.state_key, INTERNAL_STATES[want.internal_health])
         if not ok then
           local restore_failed = false
           if old_state ~= nil then
@@ -1289,8 +1368,10 @@ function checker:set_targets(targets)
     local cur_ver = self.shm:get(self.TARGET_VERSION)
     for i = 1, #to_remove do
       local rem = to_remove[i]
+      local key_reused = desired_by_id[rem.id] ~= nil
       local counter_key = key_for(self.TARGET_COUNTER, rem.ip, rem.port, rem.hostname)
       if rem.local_only and source ~= nil
+         and not key_reused
          and self.shm:get(rem.id) == nil
          and self.version_applied and cur_ver and cur_ver > self.version_applied
       then
@@ -1307,7 +1388,9 @@ function checker:set_targets(targets)
           remember_removed(self, rem.id, cur_ver)
         end
       else
-        clear_target_data_from_shm(self, rem.ip, rem.port, rem.hostname)
+        if not key_reused then
+          clear_target_data_from_shm(self, rem.ip, rem.port, rem.hostname)
+        end
         self:raise_event(self.events.remove, rem.ip, rem.port, rem.hostname)
         bumped_version = true
       end
@@ -2678,6 +2761,7 @@ local function sync_targets(self, budget, raw, members, version)
 
   local list = deserialize(raw)
   local listed = #list
+  local hdr_gen = self.hostheaders_gen
   -- decoding is one step that cannot be split: it is paid for afterwards
   if sync_spend(budget, listed) and (self.targets ~= targets or self.stopped) then
     return false
@@ -2715,7 +2799,7 @@ local function sync_targets(self, budget, raw, members, version)
     if target then
       target.sync_mark = mark
     end
-    if self.target_hostheaders then
+    if self.target_hostheaders and self.hostheaders_gen == hdr_gen then
       self.target_hostheaders[target_key] = entry.hostheader or false
     end
     if sync_spend(budget, SYNC_COST_LISTED) and (self.targets ~= targets or self.stopped) then
@@ -2860,6 +2944,8 @@ local function sync_from_shm(self, budget)
   if queue then
     self.event_queue = nil
     self.event_draining = true
+    self.event_draining_queue = queue
+    self.event_draining_idx = 1
     local i = 1
     local drain_ok, drain_err = pcall(function()
       while i <= #queue do
@@ -2869,6 +2955,7 @@ local function sync_from_shm(self, budget)
         apply_event(self, queue[i], queue[i + 1])
         -- an error after this point cannot apply the event a second time
         i = i + 2
+        self.event_draining_idx = i
         sync_spend(budget, 1)
       end
     end)
@@ -2892,6 +2979,8 @@ local function sync_from_shm(self, budget)
       self.event_queue = remaining
     end
     self.event_draining = nil
+    self.event_draining_queue = nil
+    self.event_draining_idx = nil
     if not drain_ok then
       error(drain_err)
     end
@@ -3339,13 +3428,20 @@ local function parse_checks(checks, top_type)
              and not string_find(parsed.active.https_sni, "[\r\n%z]")),
          "checks.active.https_sni must be a string without CR/LF")
   assert(#parsed.active.http_method > 0
-         and not string_find(parsed.active.http_method, "[\r\n%z ]"),
+         and not string_find(parsed.active.http_method, "[%s%z]"),
          "checks.active.http_method must not contain whitespace or CR/LF")
-  assert(not string_find(parsed.active.http_path, "[\r\n%z ]"),
+  assert(not string_find(parsed.active.http_path, "[%s%z]"),
          "checks.active.http_path must not contain whitespace or CR/LF")
   parsed.active.req_headers = deepcopy(parsed.active.req_headers)
   if is_array(parsed.active.req_headers) then
-    for _, line in ipairs(parsed.active.req_headers) do
+    local hdr_count = nkeys(parsed.active.req_headers)
+    for k in pairs(parsed.active.req_headers) do
+      assert(type(k) == "number" and k >= 1 and math_floor(k) == k,
+             "checks.active.req_headers entries must be a dense array")
+    end
+    for i = 1, hdr_count do
+      local line = parsed.active.req_headers[i]
+      assert(line ~= nil, "checks.active.req_headers entries must be a dense array")
       assert(type(line) == "string" and not string_find(line, "[\r\n%z]"),
              "checks.active.req_headers entries must be strings without CR/LF")
     end
@@ -3354,8 +3450,15 @@ local function parse_checks(checks, top_type)
       assert(type(k) == "string" and #k > 0 and not string_find(k, "[\r\n%z:]"),
              "checks.active.req_headers header names must be valid strings")
       if type(vals) == "table" then
-        for _, val in ipairs(vals) do
-          assert(not string_find(tostring(val), "[\r\n%z]"),
+        local val_count = nkeys(vals)
+        for vk in pairs(vals) do
+          assert(type(vk) == "number" and vk >= 1 and math_floor(vk) == vk,
+                 "checks.active.req_headers value lists must be dense arrays")
+        end
+        for i = 1, val_count do
+          local val = vals[i]
+          assert(val ~= nil and type(val) ~= "table"
+                 and not string_find(tostring(val), "[\r\n%z]"),
                  "checks.active.req_headers values must not contain CR/LF")
         end
       else

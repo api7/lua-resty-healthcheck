@@ -42,6 +42,13 @@ our $HttpConfig = qq{
                 return ngx.exit(503)
             }
         }
+        location = /probe-slow {
+            content_by_lua_block {
+                ngx.shared.test_shm:set("slow_probe_in_flight", true)
+                ngx.sleep(0.15)
+                return ngx.exit(200)
+            }
+        }
     }
 
     server {
@@ -102,6 +109,20 @@ our $HttpConfig = qq{
 };
 
 our $Config = q{
+    location = /non_yieldable_lock_probe {
+        content_by_lua_block { ngx.print("ok") }
+        log_by_lua_block {
+            local c = _G.__NON_YIELDABLE_CHECKER
+            if c then
+                local lck = assert(require("resty.lock"):new("test_shm", { timeout = 0 }))
+                assert(lck:lock(c.TARGET_LIST_LOCK))
+                local ok, err = c:set_targets({ { ip = "127.0.0.1", port = 11111 } })
+                assert(lck:unlock())
+                ngx.shared.test_shm:set("non_yieldable_lock_res",
+                                        tostring(ok) .. "|" .. tostring(err))
+            end
+        }
+    }
     location ~ ^/test/(.*)$ {
         content_by_lua_block {
             if ngx.var.uri == "/test/cjson_fallback" then

@@ -251,6 +251,49 @@ local function run(new_checker, we, op)
     assert(not ok and err:find("failed to store target_list in shm: ", 1, true) == 1)
     assert(raw:get(c.TARGET_STATE .. ":" .. ip .. ":11111:" .. ip) == 2)
     assert(raw:get(c.TARGET_STATE .. ":" .. ip .. ":44444:" .. ip) == nil)
+
+    -- Rollback restoration failure surfaces "; rollback incomplete".
+    local real_shm = c.shm
+    local fail_restore = false
+    c.shm = setmetatable({}, {
+      __index = function(_, method)
+        return function(_, key, ...)
+          if key == c.TARGET_LIST_STAGING and method == "safe_set" then
+            fail_restore = true
+            return nil, "no memory"
+          end
+          if fail_restore and (method == "safe_set" or method == "safe_add") then
+            return nil, "no memory"
+          end
+          return real_shm[method](real_shm, key, ...)
+        end
+      end,
+    })
+    local rb_ok, rb_err = c:set_targets({
+      { ip = ip, port = 11111, is_healthy = true, hostheader = "rb.local" },
+    })
+    c.shm = real_shm
+    assert(raw:set(c.TARGET_STATE .. ":" .. ip .. ":11111:" .. ip, 2))
+    assert(not rb_ok and tostring(rb_err):find("; rollback incomplete", 1, true),
+           "expected '; rollback incomplete', got: " .. tostring(rb_err))
+
+    -- Lock contention in a non-yieldable phase (log_by_lua) returns nil + error, never "scheduled".
+    raw:delete("non_yieldable_lock_res")
+    _G.__NON_YIELDABLE_CHECKER = c
+    local sock = assert(ngx.socket.tcp())
+    assert(sock:connect("127.0.0.1", tonumber(ngx.var.server_port)))
+    assert(sock:send("GET /non_yieldable_lock_probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+    repeat
+      local line = sock:receive("*l")
+    until not line
+    sock:close()
+    _G.__NON_YIELDABLE_CHECKER = nil
+    wait_until(function()
+      return raw:get("non_yieldable_lock_res") ~= nil
+    end, "timed out waiting for non-yieldable lock probe")
+    local ny_res = raw:get("non_yieldable_lock_res")
+    assert(ny_res:find("^nil|failed acquiring lock"), "unexpected non-yieldable result: " .. tostring(ny_res))
+
     ngx.say("rollback ok")
     return
   end
@@ -331,6 +374,61 @@ local function run(new_checker, we, op)
     ngx.sleep(0.01)
     healthcheck._reconcile()
     assert(c:get_target_status(ip, 22222) == nil, "c did not reconcile empty restored list")
+
+    -- List-absent recovery with { new_target, survivor } preserves survivor on no-memory failure.
+    assert(c:set_targets({
+      { ip = ip, port = 22222, is_healthy = false, hostheader = "old.local" },
+    }))
+    flush_events(we)
+    raw:set(c.TARGET_COUNTER .. ":" .. ip .. ":22222:" .. ip, 256)
+    raw:delete(c.TARGET_LIST)
+    local real_shm = c.shm
+    c.shm = setmetatable({}, {
+      __index = function(_, method)
+        return function(_, key, ...)
+          if key == c.TARGET_STATE .. ":" .. ip .. ":55555:" .. ip and method == "safe_set" then
+            return nil, "no memory"
+          end
+          return real_shm[method](real_shm, key, ...)
+        end
+      end,
+    })
+    local surv_ok, surv_err = c:set_targets({
+      { ip = ip, port = 55555, is_healthy = true },
+      { ip = ip, port = 22222, is_healthy = true, hostheader = "old.local" },
+    })
+    c.shm = real_shm
+    assert(not surv_ok and tostring(surv_err):find("no memory", 1, true))
+    assert(raw:get(c.TARGET_STATE .. ":" .. ip .. ":22222:" .. ip) == 2,
+           "survivor state lost when preceding new target write failed")
+
+    -- Genuine caller hostheader change while syncing is active (no peer event) resets state and counters.
+    c.syncing = true
+    assert(c:set_targets({
+      { ip = ip, port = 22222, is_healthy = true, hostheader = "new.local" },
+    }))
+    c.syncing = nil
+    flush_events(we)
+    assert(raw:get(c.TARGET_STATE .. ":" .. ip .. ":22222:" .. ip) == 1,
+           "genuine hostheader change during active sync did not reset state")
+    assert(raw:get(c.TARGET_COUNTER .. ":" .. ip .. ":22222:" .. ip) == nil,
+           "genuine hostheader change during active sync did not clear counter")
+
+    -- Queued peer event for new2.local while syncing is active preserves peer's committed unhealthy state.
+    raw:delete(c.TARGET_LIST)
+    assert(raw:set(c.TARGET_STATE .. ":" .. ip .. ":22222:" .. ip, 2))
+    c.syncing = true
+    c.event_queue = {
+      c.events.healthy,
+      { ip = ip, port = 22222, hostname = ip, hostheader_marker = "new2.local" },
+    }
+    assert(c:set_targets({
+      { ip = ip, port = 22222, is_healthy = true, hostheader = "new2.local" },
+    }))
+    c.event_queue = nil
+    c.syncing = nil
+    assert(raw:get(c.TARGET_STATE .. ":" .. ip .. ":22222:" .. ip) == 2,
+           "peer committed unhealthy state was overwritten despite queued hostheader event")
 
     ngx.say("evicted recovery ok")
     return
@@ -512,6 +610,79 @@ local function run(new_checker, we, op)
       return c:get_target_status(ip, 2129) == true
     end, "updated hostheader was not sent on active HTTP probe")
 
+    -- In-flight active probe uses its captured `active` snapshot across concurrent update_checks.
+    raw:delete("slow_probe_in_flight")
+    assert(c:set_targets({
+      { ip = ip, port = 2129, is_healthy = false },
+    }))
+    flush_events(we)
+    assert(c:update_checks({
+      active = {
+        type = "http",
+        http_path = "/probe-slow",
+        req_headers = {},
+        healthy = { interval = 0, http_statuses = { 200 }, successes = 1 },
+        unhealthy = { interval = 0.05, http_statuses = { 500 }, http_failures = 1 },
+      },
+    }))
+    wait_until(function()
+      return raw:get("slow_probe_in_flight") == true
+    end, "slow probe did not enter flight")
+    assert(c:update_checks({
+      active = {
+        type = "http",
+        http_path = "/probe-slow",
+        req_headers = {},
+        healthy = { interval = 0, http_statuses = { 204 }, successes = 1 },
+        unhealthy = { interval = 0, http_statuses = { 200 }, http_failures = 1 },
+      },
+    }))
+    wait_until(function()
+      we.poll()
+      return c:get_target_status(ip, 2129) == true
+    end, "in-flight probe did not classify response with captured active snapshot")
+
+    -- Mutating caller req_headers (including shared subtables) after update_checks
+    -- does not mutate checker state or leak injected headers onto wire probes,
+    -- and sparse header arrays / whitespace in http_path are rejected.
+    local bad_sparse_hdr, bad_sparse_err = pcall(c.update_checks, c, {
+      active = { type = "http", req_headers = { "X-A: 1", nil, "X-B: 2" } },
+    })
+    assert(not bad_sparse_hdr and tostring(bad_sparse_err):find("dense array", 1, true),
+           "sparse req_headers array must be rejected: " .. tostring(bad_sparse_err))
+    local bad_hash_sparse = pcall(c.update_checks, c, {
+      active = { type = "http", req_headers = { [1] = "X-A: 1", [3] = "X-B: 2" } },
+    })
+    assert(not bad_hash_sparse, "hash-part sparse req_headers must be rejected")
+    local bad_tab_ok = pcall(c.update_checks, c, {
+      active = { type = "http", http_path = "/bad\tpath" },
+    })
+    assert(not bad_tab_ok, "tab in http_path must be rejected")
+
+    local shared_hdr = { "clean" }
+    local caller_hdrs = { ["X-One"] = shared_hdr, ["X-Two"] = shared_hdr }
+    assert(c:update_checks({
+      active = {
+        type = "http",
+        http_path = "/probe-empty-hdr",
+        req_headers = caller_hdrs,
+        healthy = { interval = 0.1, http_statuses = { 200 }, successes = 1 },
+        unhealthy = { interval = 0.1, http_statuses = { 500 }, http_failures = 1 },
+      },
+    }))
+    shared_hdr[1] = "clean\r\nX-Check: injected"
+    caller_hdrs["X-Check"] = "injected"
+    assert(c.checks.active.req_headers["X-One"][1] == "clean"
+           and c.checks.active.req_headers["X-Two"][1] == "clean"
+           and c.checks.active.req_headers["X-Check"] == nil)
+    assert(c:set_targets({
+      { ip = ip, port = 2129, is_healthy = false },
+    }))
+    wait_until(function()
+      we.poll()
+      return c:get_target_status(ip, 2129) == true
+    end, "post-update_checks mutation of req_headers leaked onto wire probe")
+
     -- Disabling active intervals releases the periodic lock.
     assert(c:update_checks({
       active = {
@@ -552,6 +723,134 @@ local function run(new_checker, we, op)
     assert(not col_ok and tostring(col_err):find("collides", 1, true),
            "colliding target tuples should be rejected")
 
+    -- Cross-call state_key collision replacement removes the old tuple and initializes the new tuple.
+    assert(c:set_targets({
+      { ip = "::1", port = 80, hostname = "443:2001:db8::1", is_healthy = false },
+    }))
+    flush_events(we)
+    assert(c:get_target_status("::1", 80, "443:2001:db8::1") == false)
+    assert(c:set_targets({
+      { ip = "::1:80", port = 443, hostname = "2001:db8::1", is_healthy = true },
+    }))
+    flush_events(we)
+    assert(c:get_target_status("::1", 80, "443:2001:db8::1") == nil)
+    assert(c:get_target_status("::1:80", 443, "2001:db8::1") == true)
+
+    -- Non-yieldable log phase lock contention fails synchronously (never returns "scheduled").
+    raw:delete("non_yieldable_lock_res")
+    _G.__NON_YIELDABLE_CHECKER = c
+    local ny_sock = assert(ngx.socket.tcp())
+    assert(ny_sock:connect("127.0.0.1", tonumber(ngx.var.server_port)))
+    assert(ny_sock:send("GET /non_yieldable_lock_probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+    repeat
+      local line = ny_sock:receive("*l")
+    until not line
+    ny_sock:close()
+    wait_until(function()
+      return raw:get("non_yieldable_lock_res") ~= nil
+    end, "log_by_lua_block lock probe did not finish")
+    _G.__NON_YIELDABLE_CHECKER = nil
+    local lock_res = raw:get("non_yieldable_lock_res")
+    assert(lock_res:find("nil|failed acquiring lock", 1, true) == 1,
+           "expected synchronous lock error, got: " .. tostring(lock_res))
+
+    -- Rollback failure appends "; rollback incomplete", and list-absent survivor state
+    -- is preserved even when a new target precedes the survivor in `targets`.
+    assert(c:set_targets({
+      { ip = ip, port = 11111, is_healthy = false, hostheader = "orig.local" },
+    }))
+    flush_events(we)
+    local real_shm = c.shm
+    local fail_restore = false
+    c.shm = setmetatable({}, {
+      __index = function(_, method)
+        return function(_, key, ...)
+          if key == c.TARGET_LIST_STAGING and method == "safe_set" then
+            fail_restore = true
+            return nil, "no memory"
+          end
+          if fail_restore and (method == "safe_set" or method == "safe_add") then
+            return nil, "no memory"
+          end
+          return real_shm[method](real_shm, key, ...)
+        end
+      end,
+    })
+    local rb_ok, rb_err = c:set_targets({
+      { ip = ip, port = 11111, is_healthy = true, hostheader = "rb-new.local" },
+    })
+    c.shm = real_shm
+    assert(not rb_ok and tostring(rb_err):find("; rollback incomplete", 1, true),
+           "expected '; rollback incomplete', got: " .. tostring(rb_err))
+    assert(raw:set(c.TARGET_STATE .. ":" .. ip .. ":11111:" .. ip, 2))
+    assert(c:set_targets({
+      { ip = ip, port = 11111, is_healthy = false, hostheader = "orig.local" },
+    }))
+    flush_events(we)
+
+    -- Simulate list eviction + survivor key evicted mid-batch when new target precedes survivor:
+    local state_11111 = c.TARGET_STATE .. ":" .. ip .. ":11111:" .. ip
+    local state_44444 = c.TARGET_STATE .. ":" .. ip .. ":44444:" .. ip
+    raw:delete(c.TARGET_LIST)
+    c.shm = setmetatable({}, {
+      __index = function(_, method)
+        return function(_, key, ...)
+          if key == state_44444 and method == "safe_set" then
+            real_shm:delete(state_11111)
+          elseif key == c.TARGET_LIST and method == "safe_add" then
+            return nil, "no memory"
+          end
+          return real_shm[method](real_shm, key, ...)
+        end
+      end,
+    })
+    local surv_ok, surv_err = c:set_targets({
+      { ip = ip, port = 44444, is_healthy = true },
+      { ip = ip, port = 11111, is_healthy = true, hostheader = "orig.local" },
+    })
+    c.shm = real_shm
+    assert(not surv_ok and tostring(surv_err):find("no memory", 1, true))
+    assert(raw:get(state_11111) == 2, "survivor state_11111 was lost on failed list-absent batch")
+    assert(raw:get(state_44444) == nil)
+    -- Restore clean list before testing syncing + hostheader cases:
+    assert(c:set_targets({
+      { ip = ip, port = 11111, is_healthy = false, hostheader = "orig.local" },
+    }))
+    flush_events(we)
+
+    -- Active sync + evicted list:
+    -- (a) queued peer hostheader event preserves peer's committed unhealthy state
+    raw:delete(c.TARGET_LIST)
+    raw:set(state_11111, 2)
+    c.syncing = true
+    c.event_queue = {
+      c.events.healthy,
+      { ip = ip, port = 11111, hostname = ip, hostheader_marker = "peer.local" },
+    }
+    assert(c:set_targets({
+      { ip = ip, port = 11111, is_healthy = true, hostheader = "peer.local" },
+    }))
+    c.syncing = nil
+    c.event_queue = nil
+    flush_events(we)
+    assert(raw:get(state_11111) == 2,
+           "queued peer hostheader change should preserve committed unhealthy state")
+
+    -- (b) active sync with NO queued peer hostheader event still resets on genuine caller hostheader change
+    raw:delete(c.TARGET_LIST)
+    local ctr_11111 = c.TARGET_COUNTER .. ":" .. ip .. ":11111:" .. ip
+    raw:set(ctr_11111, 99)
+    c.syncing = true
+    assert(c:set_targets({
+      { ip = ip, port = 11111, is_healthy = true, hostheader = "caller-new.local" },
+    }))
+    c.syncing = nil
+    c.event_queue = nil
+    flush_events(we)
+    assert(raw:get(state_11111) == 1 and raw:get(ctr_11111) == nil,
+           "genuine caller hostheader change during active sync must reset state and counters")
+
+    stats = wrap_shm_stats(c)
     assert(c:set_targets({
       { ip = ip, port = 11111, is_healthy = false, meta = { env = "blue", rack = "a", [1] = "blue" } },
     }))
