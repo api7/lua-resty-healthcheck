@@ -33,6 +33,9 @@ our $HttpConfig = qq{
         }
         location = /probe-host {
             content_by_lua_block {
+                if ngx.var.http_host == "v1.example.test" then
+                    ngx.shared.test_shm:set("probe_host_v1_seen", true)
+                end
                 if ngx.var.http_host == "v2.example.test" then
                     return ngx.exit(200)
                 end

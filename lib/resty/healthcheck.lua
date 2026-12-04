@@ -416,7 +416,7 @@ local function watched_shm(shm_name)
 end
 
 
-local run_locked, read_locked
+local run_locked, read_locked, try_locked
 do
   -- resty_lock is restricted to this scope in order to keep sensitive
   -- lock-handling code separate separate from all other business logic
@@ -543,6 +543,12 @@ do
 
   read_locked = function(self, key, fn, ...)
     -- A synchronous read must never return a scheduled timer as its value.
+    return with_lock(self, key, false, fn, ...)
+  end
+
+  -- Synchronous write helper: acquires the lock or fails immediately in a
+  -- non-yieldable phase rather than deferring to a timer and returning "scheduled".
+  try_locked = function(self, key, fn, ...)
     return with_lock(self, key, false, fn, ...)
   end
 end
@@ -782,6 +788,11 @@ local function locking_target_list(self, fn, repair)
 end
 
 
+local function locking_target_list_sync(self, fn)
+  return try_locked(self, self.TARGET_LIST_LOCK, with_target_list, self, fn)
+end
+
+
 --- Get a target
 local function get_target(self, ip, port, hostname)
   hostname = hostname or ip
@@ -988,9 +999,18 @@ end
 -- @return `true` on success, or `nil + error` on failure.
 function checker:set_targets(targets)
   assert(type(targets) == "table", "targets must be a table")
+  local target_count = 0
+  for k in pairs(targets) do
+    assert(type(k) == "number" and k >= 1 and math_floor(k) == k,
+           "targets must be a dense array")
+    target_count = target_count + 1
+  end
+  for i = 1, target_count do
+    assert(targets[i] ~= nil, "targets must be a dense array")
+  end
 
-  local desired = new_tab(#targets, 0)
-  local desired_by_id = new_tab(0, #targets)
+  local desired = new_tab(target_count, 0)
+  local desired_by_id = new_tab(0, target_count)
   for _, entry in ipairs(targets) do
     assert(type(entry) == "table", "each target must be a table")
     assert(type(entry.ip) == "string" and #entry.ip > 0
@@ -1014,7 +1034,12 @@ function checker:set_targets(targets)
     local is_healthy = entry.is_healthy == nil and true or entry.is_healthy
     local hostheader = entry.hostheader or nil
     local state_key = key_for(self.TARGET_STATE, ip, port, hostname)
-    if not desired_by_id[state_key] then
+    local existing_item = desired_by_id[state_key]
+    if existing_item then
+      assert(existing_item.ip == ip and existing_item.port == port
+             and existing_item.hostname == hostname,
+             "target collides with existing target storage key")
+    else
       local item = {
         ip = ip,
         port = port,
@@ -1031,17 +1056,46 @@ function checker:set_targets(targets)
   end
 
   local function rollback_states(undo)
+    local rollback_failed = false
     for i = #undo, 1, -1 do
       local item = undo[i]
       if item.old == nil then
         self.shm:delete(item.key)
+      elseif item.survivor then
+        local ok, add_err = self.shm:safe_add(item.key, item.old)
+        if not ok and add_err ~= "exists" then
+          rollback_failed = true
+          self:log(ERR, "failed restoring survivor state during rollback for '",
+                   item.key, "': ", add_err)
+        end
       else
-        local ok = self.shm:safe_set(item.key, item.old)
+        local ok, set_err = self.shm:safe_set(item.key, item.old)
         if not ok then
-          self.shm:safe_add(item.key, item.old)
+          local add_ok, add_err = self.shm:safe_add(item.key, item.old)
+          if not add_ok then
+            rollback_failed = true
+            self:log(ERR, "failed restoring target state during rollback for '",
+                     item.key, "': safe_set=", set_err, ", safe_add=", add_err)
+          end
         end
       end
     end
+    return not rollback_failed
+  end
+
+  local function meta_matches(stored_meta, want_meta)
+    if deep_eq(stored_meta, want_meta) then
+      return true
+    end
+    if type(stored_meta) ~= "table" or type(want_meta) ~= "table" then
+      return false
+    end
+    local ok, encoded = pcall(serialize, want_meta)
+    if not ok or not encoded then
+      return false
+    end
+    local dec_ok, decoded = pcall(deserialize, encoded)
+    return dec_ok and deep_eq(stored_meta, decoded)
   end
 
   local function sync_known_headers()
@@ -1056,7 +1110,7 @@ function checker:set_targets(targets)
     self.target_hostheaders = next_headers
   end
 
-  return locking_target_list(self, function(target_list, source)
+  return locking_target_list_sync(self, function(target_list, source)
     local local_targets = self.targets or EMPTY
     local list_matches = false
 
@@ -1069,7 +1123,7 @@ function checker:set_targets(targets)
         if cur.ip ~= want.ip or cur.port ~= want.port or cur_host ~= want.hostname
            or (cur.hostheader or nil) ~= want.hostheader
            or cur.purge_time ~= nil
-           or not deep_eq(cur.meta, want.meta)
+           or not meta_matches(cur.meta, want.meta)
         then
           list_matches = false
           break
@@ -1157,11 +1211,16 @@ function checker:set_targets(targets)
       if existing then
         keep_state = (existing.hostheader or nil) == want.hostheader
       elseif source == nil and local_known then
-        keep_state = recorded_hdr == nil or recorded_hdr == want_hdr_marker
+        -- When peer events are queued during an interrupted sync pass, the
+        -- local hostheader map may be stale relative to committed shm state.
+        keep_state = (self.syncing or self.event_draining or self.event_queue ~= nil
+                      or self.event_queue_overflow)
+                     or recorded_hdr == nil or recorded_hdr == want_hdr_marker
       end
 
       if keep_state then
-        if self.shm:get(want.state_key) == nil then
+        local existing_shm_state = self.shm:get(want.state_key)
+        if existing_shm_state == nil then
           local fill_health = (local_known and local_known.internal_health) or want.internal_health
           local ok, err = self.shm:safe_add(want.state_key, INTERNAL_STATES[fill_health])
           if ok then
@@ -1172,9 +1231,14 @@ function checker:set_targets(targets)
               hostheader_marker = want_hdr_marker,
             }
           elseif err ~= "exists" then
-            rollback_states(undo_states)
+            local rb_ok = rollback_states(undo_states)
             return nil, "failed to set initial health status in shm: " .. err
+                        .. (rb_ok and "" or "; rollback incomplete")
           end
+        elseif source == nil then
+          undo_states[#undo_states + 1] = {
+            key = want.state_key, old = existing_shm_state, survivor = true,
+          }
         end
       else
         local old_state = self.shm:get(want.state_key)
@@ -1185,11 +1249,18 @@ function checker:set_targets(targets)
           ok, err = self.shm:set(want.state_key, INTERNAL_STATES[want.internal_health])
         end
         if not ok then
+          local restore_failed = false
           if old_state ~= nil then
-            self.shm:safe_add(want.state_key, old_state)
+            local add_ok, add_err = self.shm:safe_add(want.state_key, old_state)
+            if not add_ok and add_err ~= "exists" then
+              restore_failed = true
+              self:log(ERR, "failed restoring target state after write failure for '",
+                       want.state_key, "': ", add_err)
+            end
           end
-          rollback_states(undo_states)
+          local rb_ok = rollback_states(undo_states)
           return nil, "failed to set initial health status in shm: " .. err
+                      .. ((rb_ok and not restore_failed) and "" or "; rollback incomplete")
         end
         undo_states[#undo_states + 1] = { key = want.state_key, old = old_state }
         counters_to_clear[#counters_to_clear + 1] = want.counter_key
@@ -1204,8 +1275,9 @@ function checker:set_targets(targets)
     if not list_matches then
       local ok, err = store_target_list(self, next_list, source, next_raw)
       if not ok then
-        rollback_states(undo_states)
+        local rb_ok = rollback_states(undo_states)
         return nil, "failed to store target_list in shm: " .. err
+                    .. (rb_ok and "" or "; rollback incomplete")
       end
     end
 
@@ -1570,9 +1642,10 @@ end
 -- @param hostname (optional) hostname of the target being checked.
 -- @param check (optional) the type of check, either "passive" or "active", default "passive".
 -- @return `true` on success, or `nil + error` on failure.
-function checker:report_success(ip, port, hostname, check)
+function checker:report_success(ip, port, hostname, check, check_cfg)
 
-  local limit = self.checks[check or "passive"].healthy.successes
+  local checks = (check == "active" and check_cfg) or self.checks[check or "passive"]
+  local limit = checks.healthy.successes
 
   return incr_counter(self, "healthy", ip, port, hostname, limit, CTR_SUCCESS)
 
@@ -1593,10 +1666,10 @@ end
 -- @param check (optional) the type of check, either "passive" or "active", default "passive".
 -- @return `true` on success, `nil` if the status was ignored (not in active or
 -- passive health check lists) or `nil + error` on failure.
-function checker:report_http_status(ip, port, hostname, http_status, check)
+function checker:report_http_status(ip, port, hostname, http_status, check, check_cfg)
   http_status = tonumber(http_status) or 0
 
-  local checks = self.checks[check or "passive"]
+  local checks = (check == "active" and check_cfg) or self.checks[check or "passive"]
 
   local status_type, limit, ctr
   if checks.healthy.http_statuses[http_status] then
@@ -1629,9 +1702,10 @@ end
 -- https://github.com/openresty/lua-resty-core/blob/master/lib/ngx/balancer.md#get_last_failure
 -- @param check (optional) the type of check, either "passive" or "active", default "passive".
 -- @return `true` on success, or `nil + error` on failure.
-function checker:report_tcp_failure(ip, port, hostname, operation, check)
+function checker:report_tcp_failure(ip, port, hostname, operation, check, check_cfg)
 
-  local limit = self.checks[check or "passive"].unhealthy.tcp_failures
+  local checks = (check == "active" and check_cfg) or self.checks[check or "passive"]
+  local limit = checks.unhealthy.tcp_failures
 
   -- TODO what do we do with the `operation` information
   return incr_counter(self, "unhealthy", ip, port, hostname, limit, CTR_TCP)
@@ -1647,9 +1721,10 @@ end
 -- @param hostname (optional) hostname of the target being checked.
 -- @param check (optional) the type of check, either "passive" or "active", default "passive".
 -- @return `true` on success, or `nil + error` on failure.
-function checker:report_timeout(ip, port, hostname, check)
+function checker:report_timeout(ip, port, hostname, check, check_cfg)
 
-  local limit = self.checks[check or "passive"].unhealthy.timeouts
+  local checks = (check == "active" and check_cfg) or self.checks[check or "passive"]
+  local limit = checks.unhealthy.timeouts
 
   return incr_counter(self, "unhealthy", ip, port, hostname, limit, CTR_TIMEOUT)
 
@@ -1775,14 +1850,14 @@ function checker:run_single_check(ip, port, hostname, hostheader)
   if not ok then
     if err == "timeout" then
       sock:close()  -- timeout errors do not close the socket.
-      return self:report_timeout(ip, port, hostname, "active")
+      return self:report_timeout(ip, port, hostname, "active", active)
     end
-    return self:report_tcp_failure(ip, port, hostname, "connect", "active")
+    return self:report_tcp_failure(ip, port, hostname, "connect", "active", active)
   end
 
   if active.type == "tcp" then
     sock:close()
-    return self:report_success(ip, port, hostname, "active")
+    return self:report_success(ip, port, hostname, "active", active)
   end
 
   if active.type == "https" then
@@ -1802,7 +1877,7 @@ function checker:run_single_check(ip, port, hostname, hostheader)
     if not session then
       sock:close()
       self:log(ERR, "failed SSL handshake with '", hostname or "", " (", ip, ":", port, ")', using server name (sni) '", https_sni, "': ", err)
-      return self:report_tcp_failure(ip, port, hostname, "connect", "active")
+      return self:report_tcp_failure(ip, port, hostname, "connect", "active", active)
     end
 
   end
@@ -1860,9 +1935,9 @@ function checker:run_single_check(ip, port, hostname, hostheader)
     self:log(ERR, "failed to send http request to '", hostname, " (", ip, ":", port, ")': ", err)
     if err == "timeout" then
       sock:close()  -- timeout errors do not close the socket.
-      return self:report_timeout(ip, port, hostname, "active")
+      return self:report_timeout(ip, port, hostname, "active", active)
     end
-    return self:report_tcp_failure(ip, port, hostname, "send", "active")
+    return self:report_tcp_failure(ip, port, hostname, "send", "active", active)
   end
 
   local status_line
@@ -1871,9 +1946,9 @@ function checker:run_single_check(ip, port, hostname, hostheader)
     self:log(ERR, "failed to receive status line from '", hostname, " (",ip, ":", port, ")': ", err)
     if err == "timeout" then
       sock:close()  -- timeout errors do not close the socket.
-      return self:report_timeout(ip, port, hostname, "active")
+      return self:report_timeout(ip, port, hostname, "active", active)
     end
-    return self:report_tcp_failure(ip, port, hostname, "receive", "active")
+    return self:report_tcp_failure(ip, port, hostname, "receive", "active", active)
   end
 
   local from, to = re_find(status_line,
@@ -1891,7 +1966,7 @@ function checker:run_single_check(ip, port, hostname, hostheader)
 
   self:log(DEBUG, "Reporting '", hostname, " (", ip, ":", port, ")' (got HTTP ", status, ")")
 
-  return self:report_http_status(ip, port, hostname, status, "active")
+  return self:report_http_status(ip, port, hostname, status, "active", active)
 end
 
 -- executes a work package (a list of checks) sequentially
@@ -3268,6 +3343,7 @@ local function parse_checks(checks, top_type)
          "checks.active.http_method must not contain whitespace or CR/LF")
   assert(not string_find(parsed.active.http_path, "[\r\n%z ]"),
          "checks.active.http_path must not contain whitespace or CR/LF")
+  parsed.active.req_headers = deepcopy(parsed.active.req_headers)
   if is_array(parsed.active.req_headers) then
     for _, line in ipairs(parsed.active.req_headers) do
       assert(type(line) == "string" and not string_find(line, "[\r\n%z]"),

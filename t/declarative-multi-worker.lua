@@ -33,7 +33,9 @@ local function run_worker(we, events_module)
     c.shm = setmetatable({}, {
       __index = function(_, method)
         return function(_, key, ...)
-          if method == "set" or method == "safe_set" or method == "safe_add" or method == "delete" then
+          if method == "set" or method == "safe_set" or method == "safe_add"
+             or method == "delete" or method == "incr"
+          then
             writes = writes + 1
           end
           return real[method](real, key, ...)
@@ -107,8 +109,11 @@ local function run_worker(we, events_module)
       else
         wait_for(function()
           we.poll()
+          local key_11111 = c.TARGET_STATE .. ":" .. ip .. ":11111:" .. ip
           return sync:get("v2_probed")
-        end, "worker 0 v2 probe")
+             and c.target_hostheaders
+             and c.target_hostheaders[key_11111] == "new.local"
+        end, "worker 0 v2 probe and peer hostheader")
 
         local writes = count_writes(c, function()
           return c:set_targets(v2_targets)
@@ -138,6 +143,8 @@ local function run_worker(we, events_module)
         assert(c:set_targets(v2_targets))
         assert(c:get_target_status(ip, 11111) == false,
                "worker 1 reset 11111 status after list eviction due to stale hostheader")
+        assert(ngx.shared.test_shm:get(c.TARGET_STATE .. ":" .. ip .. ":11111:" .. ip) == 2,
+               "shared state for 11111 was reset after list eviction")
         assert(sync:set("list_restored", true))
       end
       wait_for(function()
@@ -167,9 +174,9 @@ local function run_worker(we, events_module)
         assert(c:set_targets(v3_targets))
         assert(sync:set("v3_written", true))
       else
-        while not sync:get("v3_written") do
-          ngx.sleep(0.002)
-        end
+        wait_for(function()
+          return sync:get("v3_written")
+        end, "v3_written")
         assert(c:report_http_status(ip, 33333, ip, 500, "passive"))
         assert(c:set_targets(v3_targets))
         assert(ngx.shared.test_shm:get(c.TARGET_COUNTER .. ":" .. ip .. ":33333:" .. ip) == nil,

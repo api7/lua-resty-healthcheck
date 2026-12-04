@@ -31,7 +31,9 @@ local function wrap_shm_stats(checker, fail_mode)
   checker.shm = setmetatable({}, {
     __index = function(_, method)
       return function(_, key, ...)
-        if method == "set" or method == "safe_set" or method == "safe_add" or method == "delete" then
+        if method == "set" or method == "safe_set" or method == "safe_add"
+           or method == "delete" or method == "incr"
+        then
           stats.any_writes = stats.any_writes + 1
         end
         if key == staged and method == "safe_set" then
@@ -449,7 +451,19 @@ local function run(new_checker, we, op)
          and c:get_target_status(ip, 2130) == true
     end, "updated active checks did not take effect")
 
-    -- Updated passive checks also take effect in place.
+    -- Updated passive checks also take effect in place (pause active probing so
+    -- a 204 active probe cannot recover 2130 before asserting passive 418).
+    assert(c:update_checks({
+      active = {
+        type = "http",
+        healthy = { interval = 0 },
+        unhealthy = { interval = 0 },
+      },
+      passive = {
+        type = "http",
+        unhealthy = { http_statuses = { 418 }, http_failures = 1 },
+      },
+    }))
     assert(c:report_http_status(ip, 2130, ip, 418, "passive"))
     flush_events(we)
     assert(c:get_target_status(ip, 2130) == false, "updated passive checks did not take effect")
@@ -480,12 +494,15 @@ local function run(new_checker, we, op)
         unhealthy = { interval = 0.1, http_statuses = { 503 }, http_failures = 1 },
       },
     }))
+    raw:delete("probe_host_v1_seen")
     assert(c:set_targets({
       { ip = ip, port = 2129, is_healthy = false, hostheader = "v1.example.test" },
     }))
+    wait_until(function()
+      we.poll()
+      return raw:get("probe_host_v1_seen") == true
+    end, "timed out waiting for v1 Host probe")
     flush_events(we)
-    ngx.sleep(0.25)
-    we.poll()
     assert(c:get_target_status(ip, 2129) == false, "v1 Host unexpectedly succeeded")
     assert(c:set_targets({
       { ip = ip, port = 2129, is_healthy = false, hostheader = "v2.example.test" },
@@ -524,14 +541,25 @@ local function run(new_checker, we, op)
   if op == "cjson_fallback" then
     local c = new_checker()
     local stats = wrap_shm_stats(c)
+    -- Regression checks: sparse target arrays and key-colliding distinct tuples must fail loudly.
+    local sparse_ok, sparse_err = pcall(c.set_targets, c, { [2] = { ip = ip, port = 11111 } })
+    assert(not sparse_ok and tostring(sparse_err):find("dense array", 1, true),
+           "sparse targets should be rejected")
+    local col_ok, col_err = pcall(c.set_targets, c, {
+      { ip = "::1", port = 80, hostname = "443:2001:db8::1" },
+      { ip = "::1:80", port = 443, hostname = "2001:db8::1" },
+    })
+    assert(not col_ok and tostring(col_err):find("collides", 1, true),
+           "colliding target tuples should be rejected")
+
     assert(c:set_targets({
-      { ip = ip, port = 11111, is_healthy = false, meta = { env = "blue" } },
+      { ip = ip, port = 11111, is_healthy = false, meta = { env = "blue", rack = "a", [1] = "blue" } },
     }))
     flush_events(we)
     assert(c:get_target_status(ip, 11111) == false)
     local writes_before = stats.any_writes
     assert(c:set_targets({
-      { ip = ip, port = 11111, is_healthy = true, meta = { env = "blue" } },
+      { ip = ip, port = 11111, is_healthy = true, meta = { env = "blue", rack = "a", [1] = "blue" } },
     }))
     assert(stats.any_writes == writes_before)
 
