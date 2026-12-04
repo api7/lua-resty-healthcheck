@@ -34,6 +34,7 @@ local ipairs = ipairs
 local table_insert = table.insert
 local table_remove = table.remove
 local string_format = string.format
+local string_find = string.find
 local ssl = require("ngx.ssl")
 local resty_timer = require "resty.timer"
 local bit = require("bit")
@@ -415,7 +416,7 @@ local function watched_shm(shm_name)
 end
 
 
-local run_locked, read_locked
+local run_locked, read_locked, try_locked
 do
   -- resty_lock is restricted to this scope in order to keep sensitive
   -- lock-handling code separate separate from all other business logic
@@ -544,21 +545,28 @@ do
     -- A synchronous read must never return a scheduled timer as its value.
     return with_lock(self, key, false, fn, ...)
   end
+
+  -- Synchronous write helper: acquires the lock or fails immediately in a
+  -- non-yieldable phase rather than deferring to a timer and returning "scheduled".
+  try_locked = function(self, key, fn, ...)
+    return with_lock(self, key, false, fn, ...)
+  end
 end
 
 
 local deepcopy
 do
     local function _deepcopy(orig, copied)
-        -- prevent infinite loop when a field refers its parent
-        copied[orig] = true
-        -- If the array-like table contains nil in the middle,
-        -- the len might be smaller than the expected.
-        -- But it doesn't affect the correctness.
+        local seen = copied[orig]
+        if seen then
+            return seen
+        end
         local len = #orig
-        local copy = table.new(len, table.nkeys(orig) - len)
+        local nhash = nkeys(orig) - len
+        local copy = new_tab(len, nhash > 0 and nhash or 0)
+        copied[orig] = copy
         for orig_key, orig_value in pairs(orig) do
-            if type(orig_value) == "table" and not copied[orig_value] then
+            if type(orig_value) == "table" then
                 copy[orig_key] = _deepcopy(orig_value, copied)
             else
                 copy[orig_key] = orig_value
@@ -573,21 +581,46 @@ do
         return copy
     end
 
-
-    local copied_recorder = {}
-
     function deepcopy(orig)
-        local orig_type = type(orig)
-        if orig_type ~= 'table' then
+        if type(orig) ~= "table" then
             return orig
         end
-
-        local res = _deepcopy(orig, copied_recorder)
-        table.clear(copied_recorder)
-        return res
+        return _deepcopy(orig, {})
     end
 end
 
+
+local function deep_eq(a, b, seen)
+  if a == b then
+    return true
+  end
+  if type(a) ~= "table" or type(b) ~= "table" then
+    return false
+  end
+  seen = seen or {}
+  if seen[a] and seen[a][b] then
+    return true
+  end
+  seen[a] = seen[a] or {}
+  seen[a][b] = true
+  for k, v in pairs(a) do
+    if not deep_eq(v, b[k], seen) then
+      return false
+    end
+  end
+  for k in pairs(b) do
+    if a[k] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+
+local resync_pending
+local bump_versions
+local remember_removed
+local MAX_REMOVED_VERSIONS = 1000
 
 local checker = {}
 
@@ -668,13 +701,16 @@ end
 
 -- The caller holds TARGET_LIST_LOCK. Always write the inactive key first.
 -- Only the proposed list needs to fit, including when removing targets.
-local function store_target_list(self, targets, source)
-  -- string.buffer throws on unsupported values; cjson.safe returns nil, err.
-  local encoded, next_raw, err = pcall(serialize, targets)
-  if not encoded then
-    return nil, next_raw
-  elseif not next_raw then
-    return nil, err
+local function store_target_list(self, targets, source, next_raw)
+  if next_raw == nil then
+    -- string.buffer throws on unsupported values; cjson.safe returns nil, err.
+    local encoded, err
+    encoded, next_raw, err = pcall(serialize, targets)
+    if not encoded then
+      return nil, next_raw
+    elseif not next_raw then
+      return nil, err
+    end
   end
 
   local shm, primary, staged = self.shm, self.TARGET_LIST, self.TARGET_LIST_STAGING
@@ -746,10 +782,16 @@ local function locking_target_list(self, fn, repair)
 end
 
 
+local function locking_target_list_sync(self, fn)
+  return try_locked(self, self.TARGET_LIST_LOCK, with_target_list, self, fn)
+end
+
+
 --- Get a target
 local function get_target(self, ip, port, hostname)
   hostname = hostname or ip
-  return ((self.targets[ip] or EMPTY)[port] or EMPTY)[hostname]
+  local targets = self.targets or EMPTY
+  return ((targets[ip] or EMPTY)[port] or EMPTY)[hostname]
 end
 
 --- Add a target to the healthchecker.
@@ -777,16 +819,21 @@ function checker:add_target(ip, port, hostname, is_healthy, hostheader, tbl_meta
 
   local ok, err = locking_target_list(self, function(target_list, source)
     local found = false
+    local effective_hostheader = hostheader
 
     -- check whether we already have this target
     for _, target in ipairs(target_list) do
       if target.ip == ip and target.port == port and target.hostname == (hostname) then
         if target.purge_time == nil then
+          if self.target_hostheaders then
+            self.target_hostheaders[key_for(self.TARGET_STATE, ip, port, hostname)] = target.hostheader or false
+          end
           self:log(DEBUG, "adding an existing target: ", hostname or "", " ", ip,
                   ":", port, " (ignoring)")
           return false
         end
         target.purge_time = nil
+        effective_hostheader = target.hostheader
         found = true
         break
       end
@@ -851,8 +898,12 @@ function checker:add_target(ip, port, hostname, is_healthy, hostheader, tbl_meta
     end
 
     -- raise event for our newly added target, or for the state filled in
+    local hostheader_marker = effective_hostheader or false
     if not found or state_filled then
-      self:raise_event(self.events[internal_health], ip, port, hostname)
+      self:raise_event(self.events[internal_health], ip, port, hostname, hostheader_marker)
+    end
+    if self.target_hostheaders then
+      self.target_hostheaders[state_key] = hostheader_marker
     end
 
     return true
@@ -920,9 +971,442 @@ function checker:remove_target(ip, port, hostname)
     end
 
     clear_target_data_from_shm(self, ip, port, hostname)
+    if self.target_hostheaders then
+      self.target_hostheaders[key_for(self.TARGET_STATE, ip, port, hostname or ip)] = nil
+    end
 
     -- raise event for our removed target
     self:raise_event(self.events.remove, ip, port, hostname)
+
+    return true
+  end)
+end
+
+
+--- Reconcile the healthchecker's target list in one locked batch.
+-- Existing targets whose `(ip, port, hostname)` and `hostheader` are unchanged
+-- keep their health state; targets whose `hostheader` changed are reset to
+-- their initial state; unlisted targets are removed. If the shared target list
+-- already matches `targets` with all state keys present, no writes or events
+-- are performed.
+-- @param targets array of `{ ip, port, hostname, is_healthy, hostheader, meta }`.
+-- @return `true` on success, or `nil + error` on failure.
+function checker:set_targets(targets)
+  assert(type(targets) == "table", "targets must be a table")
+  local target_count = 0
+  for k in pairs(targets) do
+    assert(type(k) == "number" and k >= 1 and math_floor(k) == k,
+           "targets must be a dense array")
+    target_count = target_count + 1
+  end
+  for i = 1, target_count do
+    assert(targets[i] ~= nil, "targets must be a dense array")
+  end
+
+  local function tuple_key(ip, port, hostname)
+    return string_format("%d:%s:%d:%d:%s", #ip, ip, port, #hostname, hostname)
+  end
+
+  local desired = new_tab(target_count, 0)
+  local desired_by_id = new_tab(0, target_count)
+  local desired_by_tuple = new_tab(0, target_count)
+  for _, entry in ipairs(targets) do
+    assert(type(entry) == "table", "each target must be a table")
+    assert(type(entry.ip) == "string" and #entry.ip > 0
+           and not string_find(entry.ip, "[\r\n%z]"),
+           "ip must be a non-empty string without CR/LF")
+    local ip = entry.ip
+    local port = tonumber(entry.port)
+    assert(port and port >= 1 and port <= 65535 and math_floor(port) == port,
+           "port must be an integer between 1 and 65535")
+    assert(entry.hostname == nil
+           or (type(entry.hostname) == "string" and #entry.hostname > 0
+               and not string_find(entry.hostname, "[\r\n%z]")),
+           "hostname must be a non-empty string without CR/LF")
+    assert(entry.hostheader == nil or entry.hostheader == false
+           or (type(entry.hostheader) == "string" and #entry.hostheader > 0
+               and not string_find(entry.hostheader, "[\r\n%z]")),
+           "hostheader must be a non-empty string without CR/LF")
+    assert(entry.is_healthy == nil or type(entry.is_healthy) == "boolean",
+           "is_healthy must be a boolean")
+    local hostname = entry.hostname or ip
+    local is_healthy = entry.is_healthy == nil and true or entry.is_healthy
+    local hostheader = entry.hostheader or nil
+    local state_key = key_for(self.TARGET_STATE, ip, port, hostname)
+    local tkey = tuple_key(ip, port, hostname)
+    local existing_item = desired_by_id[state_key]
+    if existing_item then
+      assert(existing_item.tuple_key == tkey,
+             "target collides with existing target storage key")
+    else
+      local item = {
+        ip = ip,
+        port = port,
+        hostname = hostname,
+        hostheader = hostheader,
+        meta = entry.meta,
+        internal_health = is_healthy and "healthy" or "unhealthy",
+        state_key = state_key,
+        counter_key = key_for(self.TARGET_COUNTER, ip, port, hostname),
+        tuple_key = tkey,
+      }
+      desired[#desired + 1] = item
+      desired_by_id[state_key] = item
+      desired_by_tuple[tkey] = item
+    end
+  end
+
+  local function rollback_states(undo)
+    local rollback_failed = false
+    for i = #undo, 1, -1 do
+      local item = undo[i]
+      if item.old == nil then
+        self.shm:delete(item.key)
+      elseif item.survivor then
+        local ok, add_err = self.shm:safe_add(item.key, item.old)
+        if not ok and add_err ~= "exists" then
+          rollback_failed = true
+          self:log(ERR, "failed restoring survivor state during rollback for '",
+                   item.key, "': ", add_err)
+        end
+      else
+        local ok, set_err = self.shm:safe_set(item.key, item.old)
+        if not ok then
+          local add_ok, add_err = self.shm:safe_add(item.key, item.old)
+          if not add_ok then
+            rollback_failed = true
+            self:log(ERR, "failed restoring target state during rollback for '",
+                     item.key, "': safe_set=", set_err, ", safe_add=", add_err)
+          end
+        end
+      end
+    end
+    return not rollback_failed
+  end
+
+  local function meta_matches(stored_meta, want_meta)
+    if deep_eq(stored_meta, want_meta) then
+      return true
+    end
+    if type(stored_meta) ~= "table" or type(want_meta) ~= "table" then
+      return false
+    end
+    local ok, encoded = pcall(serialize, want_meta)
+    if not ok or not encoded then
+      return false
+    end
+    local dec_ok, decoded = pcall(deserialize, encoded)
+    return dec_ok and deep_eq(stored_meta, decoded)
+  end
+
+  local function sync_known_headers()
+    if not self.target_hostheaders then
+      return
+    end
+    local next_headers = new_tab(0, #desired)
+    for i = 1, #desired do
+      local want = desired[i]
+      next_headers[want.state_key] = want.hostheader or false
+    end
+    self.target_hostheaders = next_headers
+    self.hostheaders_gen = (self.hostheaders_gen or 0) + 1
+  end
+
+  local function scan_queued_header(hdr, queue, from, want)
+    if not queue then
+      return hdr
+    end
+    for qi = from, #queue, 2 do
+      local ev, data = queue[qi], queue[qi + 1]
+      if not (data and data.shm and data.shm ~= self.shm_name) then
+        if ev == self.events.clear then
+          hdr = nil
+        elseif data and data.ip == want.ip and data.port == want.port
+               and (data.hostname or data.ip) == want.hostname
+        then
+          if ev == self.events.remove then
+            hdr = nil
+          elseif data.hostheader_marker ~= nil then
+            hdr = data.hostheader_marker
+          end
+        end
+      end
+    end
+    return hdr
+  end
+
+  local function effective_recorded_header(recorded_hdr, want)
+    if self.event_queue_overflow then
+      return nil
+    end
+    local hdr = recorded_hdr
+    if self.event_draining and self.event_draining_queue then
+      hdr = scan_queued_header(hdr, self.event_draining_queue,
+                               self.event_draining_idx or 1, want)
+    end
+    if self.event_queue then
+      hdr = scan_queued_header(hdr, self.event_queue, 1, want)
+    end
+    return hdr
+  end
+
+  return locking_target_list_sync(self, function(target_list, source)
+    local local_targets = self.targets or EMPTY
+    local list_matches = false
+
+    if source == self.TARGET_LIST and #target_list == #desired then
+      list_matches = true
+      local all_states_present = true
+      for i = 1, #desired do
+        local cur, want = target_list[i], desired[i]
+        local cur_host = cur.hostname or cur.ip
+        if cur.ip ~= want.ip or cur.port ~= want.port or cur_host ~= want.hostname
+           or (cur.hostheader or nil) ~= want.hostheader
+           or cur.purge_time ~= nil
+           or not meta_matches(cur.meta, want.meta)
+        then
+          list_matches = false
+          break
+        end
+        if all_states_present and self.shm:get(want.state_key) == nil then
+          all_states_present = false
+        end
+      end
+      if list_matches then
+        local has_unlisted_local = false
+        for i = 1, #local_targets do
+          local t = local_targets[i]
+          if not desired_by_tuple[tuple_key(t.ip, t.port, t.hostname or t.ip)] then
+            has_unlisted_local = true
+            break
+          end
+        end
+        if all_states_present and not has_unlisted_local then
+          sync_known_headers()
+          return true
+        end
+      end
+    end
+
+    local current_by_tuple = new_tab(0, #target_list)
+    local colliding_removed_ids = {}
+    local to_remove = {}
+    local removed_tuples = {}
+    for _, t in ipairs(target_list) do
+      local hostname = t.hostname or t.ip
+      local tkey = tuple_key(t.ip, t.port, hostname)
+      local id = key_for(self.TARGET_STATE, t.ip, t.port, hostname)
+      current_by_tuple[tkey] = t
+      if not desired_by_tuple[tkey] and not removed_tuples[tkey] then
+        removed_tuples[tkey] = true
+        if desired_by_id[id] then
+          colliding_removed_ids[id] = true
+        end
+        to_remove[#to_remove + 1] = { ip = t.ip, port = t.port, hostname = hostname, id = id }
+      end
+    end
+    for i = 1, #local_targets do
+      local t = local_targets[i]
+      local hostname = t.hostname or t.ip
+      local tkey = tuple_key(t.ip, t.port, hostname)
+      local id = key_for(self.TARGET_STATE, t.ip, t.port, hostname)
+      if not desired_by_tuple[tkey] and not removed_tuples[tkey] then
+        removed_tuples[tkey] = true
+        if desired_by_id[id] then
+          colliding_removed_ids[id] = true
+        end
+        to_remove[#to_remove + 1] = {
+          ip = t.ip, port = t.port, hostname = hostname, id = id, local_only = true,
+        }
+      end
+    end
+
+    local next_list = new_tab(#desired, 0)
+    for i = 1, #desired do
+      local want = desired[i]
+      next_list[i] = {
+        ip = want.ip,
+        port = want.port,
+        hostname = want.hostname,
+        hostheader = want.hostheader,
+        meta = want.meta,
+      }
+    end
+
+    local next_raw
+    if not list_matches then
+      local encoded, enc_err
+      encoded, next_raw, enc_err = pcall(serialize, next_list)
+      if not encoded then
+        return nil, "failed to store target_list in shm: " .. tostring(next_raw)
+      elseif not next_raw then
+        return nil, "failed to store target_list in shm: " .. tostring(enc_err)
+      end
+    end
+
+    local undo_states = {}
+    local counters_to_clear = {}
+    local pending_events = {}
+    local known_headers = self.target_hostheaders
+    local keep_flags = new_tab(#desired, 0)
+    local recorded_hdrs = new_tab(#desired, 0)
+    local survivor_saved = source == nil and {} or nil
+
+    for i = 1, #desired do
+      local want = desired[i]
+      local existing = current_by_tuple[want.tuple_key]
+      local local_known = get_target(self, want.ip, want.port, want.hostname)
+      local recorded_hdr = known_headers and known_headers[want.state_key]
+      local want_hdr_marker = want.hostheader or false
+
+      local keep_state = false
+      if not colliding_removed_ids[want.state_key] then
+        if existing then
+          keep_state = (existing.hostheader or nil) == want.hostheader
+        elseif source == nil and local_known then
+          local effective_hdr = effective_recorded_header(recorded_hdr, want)
+          keep_state = effective_hdr == nil or effective_hdr == want_hdr_marker
+        end
+      end
+      keep_flags[i] = keep_state
+      recorded_hdrs[i] = recorded_hdr
+
+      if keep_state and source == nil then
+        local existing_shm_state = self.shm:get(want.state_key)
+        if existing_shm_state ~= nil then
+          survivor_saved[want.state_key] = true
+          undo_states[#undo_states + 1] = {
+            key = want.state_key, old = existing_shm_state, survivor = true,
+          }
+        end
+      end
+    end
+    if source == nil then
+      for i = 1, #to_remove do
+        local rem = to_remove[i]
+        if not desired_by_id[rem.id] then
+          local existing_shm_state = self.shm:get(rem.id)
+          if existing_shm_state ~= nil then
+            survivor_saved[rem.id] = true
+            undo_states[#undo_states + 1] = {
+              key = rem.id, old = existing_shm_state, survivor = true,
+            }
+          end
+        end
+      end
+    end
+
+    for i = 1, #desired do
+      local want = desired[i]
+      local local_known = get_target(self, want.ip, want.port, want.hostname)
+      local recorded_hdr = recorded_hdrs[i]
+      local want_hdr_marker = want.hostheader or false
+
+      if keep_flags[i] then
+        local existing_shm_state = self.shm:get(want.state_key)
+        if existing_shm_state == nil then
+          local can_use_local = local_known
+                                and (recorded_hdr == nil or recorded_hdr == want_hdr_marker)
+          local fill_health = (can_use_local and local_known.internal_health) or want.internal_health
+          local ok, err = self.shm:safe_add(want.state_key, INTERNAL_STATES[fill_health])
+          if ok then
+            if not (survivor_saved and survivor_saved[want.state_key]) then
+              undo_states[#undo_states + 1] = { key = want.state_key, old = nil }
+            end
+            pending_events[#pending_events + 1] = {
+              event = self.events[fill_health],
+              ip = want.ip, port = want.port, hostname = want.hostname,
+              hostheader_marker = want_hdr_marker,
+            }
+          elseif err ~= "exists" then
+            local rb_ok = rollback_states(undo_states)
+            return nil, "failed to set initial health status in shm: " .. err
+                        .. (rb_ok and "" or "; rollback incomplete")
+          end
+        end
+      else
+        local old_state = self.shm:get(want.state_key)
+        local ok, err = self.shm:safe_set(want.state_key, INTERNAL_STATES[want.internal_health])
+        if not ok then
+          local restore_failed = false
+          if old_state ~= nil then
+            local add_ok, add_err = self.shm:safe_add(want.state_key, old_state)
+            if not add_ok and add_err ~= "exists" then
+              restore_failed = true
+              self:log(ERR, "failed restoring target state after write failure for '",
+                       want.state_key, "': ", add_err)
+            end
+          end
+          local rb_ok = rollback_states(undo_states)
+          return nil, "failed to set initial health status in shm: " .. err
+                      .. ((rb_ok and not restore_failed) and "" or "; rollback incomplete")
+        end
+        undo_states[#undo_states + 1] = { key = want.state_key, old = old_state }
+        counters_to_clear[#counters_to_clear + 1] = want.counter_key
+        pending_events[#pending_events + 1] = {
+          event = self.events[want.internal_health],
+          ip = want.ip, port = want.port, hostname = want.hostname,
+          hostheader_marker = want_hdr_marker,
+        }
+      end
+    end
+
+    if not list_matches then
+      local ok, err = store_target_list(self, next_list, source, next_raw)
+      if not ok then
+        local rb_ok = rollback_states(undo_states)
+        return nil, "failed to store target_list in shm: " .. err
+                    .. (rb_ok and "" or "; rollback incomplete")
+      end
+    end
+
+    for i = 1, #counters_to_clear do
+      self.shm:delete(counters_to_clear[i])
+    end
+
+    local bumped_version = false
+    local cur_ver = self.shm:get(self.TARGET_VERSION)
+    for i = 1, #to_remove do
+      local rem = to_remove[i]
+      local key_reused = desired_by_id[rem.id] ~= nil
+      local counter_key = key_for(self.TARGET_COUNTER, rem.ip, rem.port, rem.hostname)
+      if rem.local_only and source ~= nil
+         and not key_reused
+         and self.shm:get(rem.id) == nil
+         and self.version_applied and cur_ver and cur_ver > self.version_applied
+      then
+        if self.shm:get(counter_key) ~= nil then
+          self.shm:delete(counter_key)
+        end
+        local at_marker_cap = self.removed_versions_n
+          and self.removed_versions_n >= MAX_REMOVED_VERSIONS
+          and not (self.removed_versions and self.removed_versions[rem.id])
+        if self.syncing or self.event_draining or self.event_queue or at_marker_cap then
+          resync_pending[self] = true
+        else
+          self:event_handler(self.events.remove, rem.ip, rem.port, rem.hostname)
+          remember_removed(self, rem.id, cur_ver)
+        end
+      else
+        if not key_reused then
+          clear_target_data_from_shm(self, rem.ip, rem.port, rem.hostname)
+        end
+        self:raise_event(self.events.remove, rem.ip, rem.port, rem.hostname)
+        bumped_version = true
+      end
+    end
+
+    sync_known_headers()
+
+    for i = 1, #pending_events do
+      local ev = pending_events[i]
+      self:raise_event(ev.event, ev.ip, ev.port, ev.hostname, ev.hostheader_marker)
+      bumped_version = true
+    end
+
+    if source == nil and not bumped_version then
+      bump_versions(self)
+    end
 
     return true
   end)
@@ -951,6 +1435,9 @@ function checker:clear()
       self.status_ver = self.status_ver + 1
     end
     self.targets = {}
+    if self.target_hostheaders then
+      self.target_hostheaders = {}
+    end
     -- the members of the copy changed without an event: they are compared
     -- with the list next time, even if the list is the one last compared
     self.membership_changed = true
@@ -1238,9 +1725,10 @@ end
 -- @param hostname (optional) hostname of the target being checked.
 -- @param check (optional) the type of check, either "passive" or "active", default "passive".
 -- @return `true` on success, or `nil + error` on failure.
-function checker:report_success(ip, port, hostname, check)
+function checker:report_success(ip, port, hostname, check, check_cfg)
 
-  local limit = self.checks[check or "passive"].healthy.successes
+  local checks = (check == "active" and check_cfg) or self.checks[check or "passive"]
+  local limit = checks.healthy.successes
 
   return incr_counter(self, "healthy", ip, port, hostname, limit, CTR_SUCCESS)
 
@@ -1261,10 +1749,10 @@ end
 -- @param check (optional) the type of check, either "passive" or "active", default "passive".
 -- @return `true` on success, `nil` if the status was ignored (not in active or
 -- passive health check lists) or `nil + error` on failure.
-function checker:report_http_status(ip, port, hostname, http_status, check)
+function checker:report_http_status(ip, port, hostname, http_status, check, check_cfg)
   http_status = tonumber(http_status) or 0
 
-  local checks = self.checks[check or "passive"]
+  local checks = (check == "active" and check_cfg) or self.checks[check or "passive"]
 
   local status_type, limit, ctr
   if checks.healthy.http_statuses[http_status] then
@@ -1297,9 +1785,10 @@ end
 -- https://github.com/openresty/lua-resty-core/blob/master/lib/ngx/balancer.md#get_last_failure
 -- @param check (optional) the type of check, either "passive" or "active", default "passive".
 -- @return `true` on success, or `nil + error` on failure.
-function checker:report_tcp_failure(ip, port, hostname, operation, check)
+function checker:report_tcp_failure(ip, port, hostname, operation, check, check_cfg)
 
-  local limit = self.checks[check or "passive"].unhealthy.tcp_failures
+  local checks = (check == "active" and check_cfg) or self.checks[check or "passive"]
+  local limit = checks.unhealthy.tcp_failures
 
   -- TODO what do we do with the `operation` information
   return incr_counter(self, "unhealthy", ip, port, hostname, limit, CTR_TCP)
@@ -1315,9 +1804,10 @@ end
 -- @param hostname (optional) hostname of the target being checked.
 -- @param check (optional) the type of check, either "passive" or "active", default "passive".
 -- @return `true` on success, or `nil + error` on failure.
-function checker:report_timeout(ip, port, hostname, check)
+function checker:report_timeout(ip, port, hostname, check, check_cfg)
 
-  local limit = self.checks[check or "passive"].unhealthy.timeouts
+  local checks = (check == "active" and check_cfg) or self.checks[check or "passive"]
+  local limit = checks.unhealthy.timeouts
 
   return incr_counter(self, "unhealthy", ip, port, hostname, limit, CTR_TIMEOUT)
 
@@ -1428,6 +1918,7 @@ end
 
 -- Runs a single healthcheck probe
 function checker:run_single_check(ip, port, hostname, hostheader)
+  local active = self.checks.active
 
   local sock, err = ngx.socket.tcp()
   if not sock then
@@ -1435,26 +1926,26 @@ function checker:run_single_check(ip, port, hostname, hostheader)
     return
   end
 
-  sock:settimeout(self.checks.active.timeout * 1000)
+  sock:settimeout(active.timeout * 1000)
 
   local ok
   ok, err = sock:connect(ip, port)
   if not ok then
     if err == "timeout" then
       sock:close()  -- timeout errors do not close the socket.
-      return self:report_timeout(ip, port, hostname, "active")
+      return self:report_timeout(ip, port, hostname, "active", active)
     end
-    return self:report_tcp_failure(ip, port, hostname, "connect", "active")
+    return self:report_tcp_failure(ip, port, hostname, "connect", "active", active)
   end
 
-  if self.checks.active.type == "tcp" then
+  if active.type == "tcp" then
     sock:close()
-    return self:report_success(ip, port, hostname, "active")
+    return self:report_success(ip, port, hostname, "active", active)
   end
 
-  if self.checks.active.type == "https" then
+  if active.type == "https" then
     local https_sni, session, err
-    https_sni = self.checks.active.https_sni or hostheader or hostname
+    https_sni = active.https_sni or hostheader or hostname
     if self.ssl_cert and self.ssl_key then
       ok, err = sock:setclientcert(self.ssl_cert, self.ssl_key)
 
@@ -1464,20 +1955,20 @@ function checker:run_single_check(ip, port, hostname, hostheader)
     end
 
     session, err = sock:sslhandshake(nil, https_sni,
-                                     self.checks.active.https_verify_certificate)
+                                     active.https_verify_certificate)
 
     if not session then
       sock:close()
       self:log(ERR, "failed SSL handshake with '", hostname or "", " (", ip, ":", port, ")', using server name (sni) '", https_sni, "': ", err)
-      return self:report_tcp_failure(ip, port, hostname, "connect", "active")
+      return self:report_tcp_failure(ip, port, hostname, "connect", "active", active)
     end
 
   end
 
-  local req_headers = self.checks.active.req_headers
-  local headers
-  if self.checks.active._headers_str then
-    headers = self.checks.active._headers_str
+  local req_headers = active.req_headers
+  local headers = ""
+  if active._headers_str then
+    headers = active._headers_str
   else
     local headers_length = nkeys(req_headers)
     if headers_length > 0 then
@@ -1504,12 +1995,12 @@ function checker:run_single_check(ip, port, hostname, hostheader)
         headers = headers .. "\r\n"
       end
     end
-    self.checks.active._headers_str = headers or ""
+    active._headers_str = headers
   end
 
-  local method = self.checks.active.http_method
-  local path = self.checks.active.http_path
-  local body = self.checks.active.http_req_body
+  local method = active.http_method
+  local path = active.http_path
+  local body = active.http_req_body
   local final_hostheader = hostheader or hostname or ip
   local request
   if body and #body > 0 then
@@ -1527,9 +2018,9 @@ function checker:run_single_check(ip, port, hostname, hostheader)
     self:log(ERR, "failed to send http request to '", hostname, " (", ip, ":", port, ")': ", err)
     if err == "timeout" then
       sock:close()  -- timeout errors do not close the socket.
-      return self:report_timeout(ip, port, hostname, "active")
+      return self:report_timeout(ip, port, hostname, "active", active)
     end
-    return self:report_tcp_failure(ip, port, hostname, "send", "active")
+    return self:report_tcp_failure(ip, port, hostname, "send", "active", active)
   end
 
   local status_line
@@ -1538,9 +2029,9 @@ function checker:run_single_check(ip, port, hostname, hostheader)
     self:log(ERR, "failed to receive status line from '", hostname, " (",ip, ":", port, ")': ", err)
     if err == "timeout" then
       sock:close()  -- timeout errors do not close the socket.
-      return self:report_timeout(ip, port, hostname, "active")
+      return self:report_timeout(ip, port, hostname, "active", active)
     end
-    return self:report_tcp_failure(ip, port, hostname, "receive", "active")
+    return self:report_tcp_failure(ip, port, hostname, "receive", "active", active)
   end
 
   local from, to = re_find(status_line,
@@ -1558,7 +2049,7 @@ function checker:run_single_check(ip, port, hostname, hostheader)
 
   self:log(DEBUG, "Reporting '", hostname, " (", ip, ":", port, ")' (got HTTP ", status, ")")
 
-  return self:report_http_status(ip, port, hostname, status, "active")
+  return self:report_http_status(ip, port, hostname, status, "active", active)
 end
 
 -- executes a work package (a list of checks) sequentially
@@ -1715,6 +2206,9 @@ function checker:event_handler(event_name, ip, port, hostname)
   local target_found = get_target(self, ip, port, hostname)
 
   if event_name == self.events.remove then
+    if self.target_hostheaders then
+      self.target_hostheaders[key_for(self.TARGET_STATE, ip, port, hostname or ip)] = nil
+    end
     if target_found then
       -- remove hash part
       self.targets[target_found.ip][target_found.port][target_found.hostname] = nil
@@ -1782,6 +2276,9 @@ function checker:event_handler(event_name, ip, port, hostname)
       self.status_ver = self.status_ver + 1
     end
     self.targets = {}
+    if self.target_hostheaders then
+      self.target_hostheaders = {}
+    end
     self.membership_changed = true
     self:log(DEBUG, "event: local cache cleared")
 
@@ -1844,7 +2341,6 @@ local SWEEP_ROUND_TICKS = 100
 local SYNC_COST_LISTED = 3     -- a listed target, in a comparison of the members
 local SYNC_COST_CHECKER = 2    -- a checker: its version and its list are read
 local MAX_QUEUED_EVENTS = 1000
-local MAX_REMOVED_VERSIONS = 1000
 local MAX_AHEAD = 128
 -- an event this far behind the version of the copy is not a late one
 local STALE_VERSION_GAP = 1000
@@ -1859,7 +2355,7 @@ local reconcile_again = false
 local reconcile_tick = 0
 local sync_seq = 0
 -- checkers to compare with shm on the next run
-local resync_pending = setmetatable({}, WEAK_KEYS)
+resync_pending = setmetatable({}, WEAK_KEYS)
 -- every checker of the worker, in an array that can be walked in pieces: a
 -- checker that was collected leaves a hole, closed by `compact_checkers`
 local checkers = setmetatable({}, { __mode = "v" })
@@ -1891,7 +2387,7 @@ end
 -- Increments the version of the checker and of its shm. Callers write the
 -- change to shm first, so a version always announces data that can be read.
 -- @return the two new versions; either is `nil` when it could not be written.
-local function bump_versions(self)
+function bump_versions(self)
   local init = version_init()
   local version, err = self.shm:incr(self.TARGET_VERSION, 1, init)
   if not version then
@@ -1999,7 +2495,7 @@ local function track_shm_version(self)
 end
 
 
-local function remember_removed(self, key, version)
+function remember_removed(self, key, version)
   if not version then
     return
   end
@@ -2096,6 +2592,11 @@ local function apply_event(self, event, data)
           if not next(by_port) then
             self.targets[target.ip] = nil
           end
+          local removed_key = key_for(self.TARGET_STATE, target.ip,
+                                      target.port, target.hostname or target.ip)
+          if self.target_hostheaders then
+            self.target_hostheaders[removed_key] = nil
+          end
           remember_removed(self, key_for(self.TARGET_STATE, target.ip,
                                          target.port, target.hostname), version)
         end
@@ -2136,6 +2637,9 @@ local function apply_event(self, event, data)
       if target then
         forget_removed(self, target_key)
         target.version = version
+        if data.hostheader_marker ~= nil and self.target_hostheaders then
+          self.target_hostheaders[key_for(self.TARGET_STATE, ip, port, hostname or ip)] = data.hostheader_marker
+        end
       elseif event == self.events.remove then
         remember_removed(self, target_key, version)
       end
@@ -2145,7 +2649,13 @@ local function apply_event(self, event, data)
   -- an event without a version comes from a worker that runs an older version
   -- of this module, during a reload: it is applied as it always was
 
-  return self:event_handler(event, data.ip, data.port, data.hostname)
+  local res = self:event_handler(event, data.ip, data.port, data.hostname)
+  if data.ip and data.hostheader_marker ~= nil and self.target_hostheaders
+     and get_target(self, data.ip, data.port, data.hostname)
+  then
+    self.target_hostheaders[key_for(self.TARGET_STATE, data.ip, data.port, data.hostname or data.ip)] = data.hostheader_marker
+  end
+  return res
 end
 
 
@@ -2251,6 +2761,7 @@ local function sync_targets(self, budget, raw, members, version)
 
   local list = deserialize(raw)
   local listed = #list
+  local hdr_gen = self.hostheaders_gen
   -- decoding is one step that cannot be split: it is paid for afterwards
   if sync_spend(budget, listed) and (self.targets ~= targets or self.stopped) then
     return false
@@ -2288,6 +2799,9 @@ local function sync_targets(self, budget, raw, members, version)
     if target then
       target.sync_mark = mark
     end
+    if self.target_hostheaders and self.hostheaders_gen == hdr_gen then
+      self.target_hostheaders[target_key] = entry.hostheader or false
+    end
     if sync_spend(budget, SYNC_COST_LISTED) and (self.targets ~= targets or self.stopped) then
       return false
     end
@@ -2310,8 +2824,11 @@ local function sync_targets(self, budget, raw, members, version)
       if not next(by_port) then
         targets[target.ip] = nil
       end
-      remember_removed(self, key_for(state_prefix, target.ip,
-                                     target.port, target.hostname), version)
+      local removed_key = key_for(state_prefix, target.ip, target.port, target.hostname or target.ip)
+      if self.target_hostheaders then
+        self.target_hostheaders[removed_key] = nil
+      end
+      remember_removed(self, removed_key, version)
     end
     if sync_spend(budget, 1 / 8) and (self.targets ~= targets or self.stopped) then
       return false
@@ -2427,6 +2944,8 @@ local function sync_from_shm(self, budget)
   if queue then
     self.event_queue = nil
     self.event_draining = true
+    self.event_draining_queue = queue
+    self.event_draining_idx = 1
     local i = 1
     local drain_ok, drain_err = pcall(function()
       while i <= #queue do
@@ -2436,6 +2955,7 @@ local function sync_from_shm(self, budget)
         apply_event(self, queue[i], queue[i + 1])
         -- an error after this point cannot apply the event a second time
         i = i + 2
+        self.event_draining_idx = i
         sync_spend(budget, 1)
       end
     end)
@@ -2459,6 +2979,8 @@ local function sync_from_shm(self, budget)
       self.event_queue = remaining
     end
     self.event_draining = nil
+    self.event_draining_queue = nil
+    self.event_draining_idx = nil
     if not drain_ok then
       error(drain_err)
     end
@@ -2682,12 +3204,13 @@ end
 -- Raises an event for a change of the targets: a status, a target added or
 -- removed, all of them cleared. The change is numbered (see `bump_versions`),
 -- and the numbers go with the event.
-function checker:raise_event(event_name, ip, port, hostname)
+function checker:raise_event(event_name, ip, port, hostname, hostheader_marker)
   local version, shm_version = bump_versions(self)
   local target = {
     ip = ip,
     port = port,
     hostname = hostname,
+    hostheader_marker = hostheader_marker,
     version = version,
     shm_version = shm_version,
     shm = self.shm_name,
@@ -2786,7 +3309,11 @@ local function fill_in_settings(opts, defaults, ctx)
         obj[k] = v
       end
     elseif default ~= NO_DEFAULT then
-      obj[k] = deepcopy(default)
+      if type(default) == "table" and not default[1] then
+        obj[k] = fill_in_settings(EMPTY, default, ctx)
+      else
+        obj[k] = deepcopy(default)
+      end
     end
 
   end
@@ -2800,6 +3327,10 @@ local defaults = {
   type = NO_DEFAULT,
   status_ver = 0,
   events_module = "resty.worker.events",
+}
+
+
+local checks_defaults = {
   checks = {
     active = {
       type = "http",
@@ -2867,6 +3398,112 @@ do
   end
 end
 
+
+local function parse_checks(checks, top_type)
+  local parsed = fill_in_settings({ checks = checks }, checks_defaults).checks
+
+  -- If using deprecated self.type, that takes precedence over
+  -- a default value. TODO: remove this in a future version
+  if top_type then
+    check_valid_type("type", top_type)
+    local raw_active = checks and checks.active
+    local raw_passive = checks and checks.passive
+    parsed.active.type = (raw_active and raw_active.type) or top_type
+    parsed.passive.type = (raw_passive and raw_passive.type) or top_type
+  end
+
+  assert(parsed.active.healthy.successes < 255,        "checks.active.healthy.successes must be at most 254")
+  assert(parsed.active.unhealthy.tcp_failures < 255,   "checks.active.unhealthy.tcp_failures must be at most 254")
+  assert(parsed.active.unhealthy.http_failures < 255,  "checks.active.unhealthy.http_failures must be at most 254")
+  assert(parsed.active.unhealthy.timeouts < 255,       "checks.active.unhealthy.timeouts must be at most 254")
+  assert(parsed.passive.healthy.successes < 255,       "checks.passive.healthy.successes must be at most 254")
+  assert(parsed.passive.unhealthy.tcp_failures < 255,  "checks.passive.unhealthy.tcp_failures must be at most 254")
+  assert(parsed.passive.unhealthy.http_failures < 255, "checks.passive.unhealthy.http_failures must be at most 254")
+  assert(parsed.passive.unhealthy.timeouts < 255,      "checks.passive.unhealthy.timeouts must be at most 254")
+
+  check_valid_type("checks.active.type", parsed.active.type)
+  check_valid_type("checks.passive.type", parsed.passive.type)
+  assert(parsed.active.https_sni == nil
+         or (type(parsed.active.https_sni) == "string"
+             and not string_find(parsed.active.https_sni, "[\r\n%z]")),
+         "checks.active.https_sni must be a string without CR/LF")
+  assert(#parsed.active.http_method > 0
+         and not string_find(parsed.active.http_method, "[%s%z]"),
+         "checks.active.http_method must not contain whitespace or CR/LF")
+  assert(not string_find(parsed.active.http_path, "[%s%z]"),
+         "checks.active.http_path must not contain whitespace or CR/LF")
+  parsed.active.req_headers = deepcopy(parsed.active.req_headers)
+  if is_array(parsed.active.req_headers) then
+    local hdr_count = nkeys(parsed.active.req_headers)
+    for k in pairs(parsed.active.req_headers) do
+      assert(type(k) == "number" and k >= 1 and math_floor(k) == k,
+             "checks.active.req_headers entries must be a dense array")
+    end
+    for i = 1, hdr_count do
+      local line = parsed.active.req_headers[i]
+      assert(line ~= nil, "checks.active.req_headers entries must be a dense array")
+      assert(type(line) == "string" and not string_find(line, "[\r\n%z]"),
+             "checks.active.req_headers entries must be strings without CR/LF")
+    end
+  else
+    for k, vals in pairs(parsed.active.req_headers) do
+      assert(type(k) == "string" and #k > 0 and not string_find(k, "[\r\n%z:]"),
+             "checks.active.req_headers header names must be valid strings")
+      if type(vals) == "table" then
+        local val_count = nkeys(vals)
+        for vk in pairs(vals) do
+          assert(type(vk) == "number" and vk >= 1 and math_floor(vk) == vk,
+                 "checks.active.req_headers value lists must be dense arrays")
+        end
+        for i = 1, val_count do
+          local val = vals[i]
+          assert(val ~= nil and type(val) ~= "table"
+                 and not string_find(tostring(val), "[\r\n%z]"),
+                 "checks.active.req_headers values must not contain CR/LF")
+        end
+      else
+        assert(not string_find(tostring(vals), "[\r\n%z]"),
+               "checks.active.req_headers values must not contain CR/LF")
+      end
+    end
+  end
+
+  to_set(parsed.active.unhealthy, "http_statuses")
+  to_set(parsed.active.healthy, "http_statuses")
+  to_set(parsed.passive.unhealthy, "http_statuses")
+  to_set(parsed.passive.healthy, "http_statuses")
+
+  return parsed
+end
+
+
+--- Update the `checks` configuration of a running healthchecker in place,
+-- preserving accumulated target health state and active probe cadence.
+-- @param checks table with active/passive check settings (same schema as `new{ checks = ... }`).
+-- @return `true` on success.
+function checker:update_checks(checks)
+  assert(type(checks) == "table", "checks must be a table")
+  local next_checks = parse_checks(checks, self.type)
+
+  if not self.stopped then
+    local now = ngx_now()
+    local prev_active = self.checks and self.checks.active
+    if next_checks.active.healthy.interval > 0 then
+      next_checks.active.healthy.active = true
+      next_checks.active.healthy.last_run =
+        (prev_active and prev_active.healthy.active and prev_active.healthy.last_run) or now
+    end
+    if next_checks.active.unhealthy.interval > 0 then
+      next_checks.active.unhealthy.active = true
+      next_checks.active.unhealthy.last_run =
+        (prev_active and prev_active.unhealthy.active and prev_active.unhealthy.last_run) or now
+    end
+  end
+
+  self.checks = next_checks
+  return true
+end
+
 --- Creates a new health-checker instance.
 -- It will be started upon creation.
 --
@@ -2911,29 +3548,10 @@ end
 function _M.new(opts)
 
   opts = opts or {}
-  local active_type = (((opts or EMPTY).checks or EMPTY).active or EMPTY).type
-  local passive_type = (((opts or EMPTY).checks or EMPTY).passive or EMPTY).type
 
   local self = fill_in_settings(opts, defaults)
 
   load_events_module(self)
-
-  -- If using deprecated self.type, that takes precedence over
-  -- a default value. TODO: remove this in a future version
-  if self.type then
-    self.checks.active.type = active_type or self.type
-    self.checks.passive.type = passive_type or self.type
-    check_valid_type("type", self.type)
-  end
-
-  assert(self.checks.active.healthy.successes < 255,        "checks.active.healthy.successes must be at most 254")
-  assert(self.checks.active.unhealthy.tcp_failures < 255,   "checks.active.unhealthy.tcp_failures must be at most 254")
-  assert(self.checks.active.unhealthy.http_failures < 255,  "checks.active.unhealthy.http_failures must be at most 254")
-  assert(self.checks.active.unhealthy.timeouts < 255,       "checks.active.unhealthy.timeouts must be at most 254")
-  assert(self.checks.passive.healthy.successes < 255,       "checks.passive.healthy.successes must be at most 254")
-  assert(self.checks.passive.unhealthy.tcp_failures < 255,  "checks.passive.unhealthy.tcp_failures must be at most 254")
-  assert(self.checks.passive.unhealthy.http_failures < 255, "checks.passive.unhealthy.http_failures must be at most 254")
-  assert(self.checks.passive.unhealthy.timeouts < 255,      "checks.passive.unhealthy.timeouts must be at most 254")
 
   if opts.test then
     self.test_get_counter = test_get_counter
@@ -2943,8 +3561,7 @@ function _M.new(opts)
   assert(self.name, "required option 'name' is missing")
   assert(self.shm_name, "required option 'shm_name' is missing")
 
-  check_valid_type("checks.active.type", self.checks.active.type)
-  check_valid_type("checks.passive.type", self.checks.passive.type)
+  self.checks = parse_checks(opts.checks, self.type)
 
   self.shm = watched_shm(tostring(opts.shm_name))
   assert(self.shm, ("no shm found by name '%s'"):format(opts.shm_name))
@@ -2967,14 +3584,9 @@ function _M.new(opts)
 
   -- other properties
   self.targets = nil     -- list of targets, initially loaded, maintained by events
+  self.target_hostheaders = {}
   self.events = nil      -- hash table with supported events (prevent magic strings)
   self.ev_callback = nil -- callback closure per checker instance
-
-  -- Convert status lists to sets
-  to_set(self.checks.active.unhealthy, "http_statuses")
-  to_set(self.checks.active.healthy, "http_statuses")
-  to_set(self.checks.passive.unhealthy, "http_statuses")
-  to_set(self.checks.passive.healthy, "http_statuses")
 
   -- decorate with methods and constants
   self.events = EVENTS
@@ -3014,7 +3626,8 @@ function _M.new(opts)
 
       -- load individual statuses
       for _, target in ipairs(self.targets) do
-        local state_key = key_for(self.TARGET_STATE, target.ip, target.port, target.hostname)
+        local state_key = key_for(self.TARGET_STATE, target.ip, target.port, target.hostname or target.ip)
+        self.target_hostheaders[state_key] = target.hostheader or false
         target.internal_health = INTERNAL_STATES[self.shm:get(state_key)]
         self:log(DEBUG, "Got initial status ", target.internal_health, " ",
                         target.hostname, " ", target.ip, ":", target.port)
@@ -3136,6 +3749,9 @@ function _M.new(opts)
 
                 for _, target in ipairs(removed_targets) do
                   clear_target_data_from_shm(checker_obj, target.ip, target.port, target.hostname)
+                  if checker_obj.target_hostheaders then
+                    checker_obj.target_hostheaders[key_for(checker_obj.TARGET_STATE, target.ip, target.port, target.hostname or target.ip)] = nil
+                  end
                   checker_obj:raise_event(checker_obj.events.remove, target.ip, target.port, target.hostname)
                 end
               end
@@ -3246,12 +3862,13 @@ function _M.get_target_list(name, shm_name)
   self.TARGET_LIST      = SHM_PREFIX .. self.name .. ":target_list"
   self.TARGET_LIST_STAGING = STAGED_LIST_PREFIX .. self.name
   self.TARGET_LIST_LOCK = SHM_PREFIX .. self.name .. ":target_list_lock"
+  self.TARGET_LOCK      = SHM_PREFIX .. self.name .. ":target_lock"
   self.LOG_PREFIX       = LOG_PREFIX .. "(" .. self.name .. ") "
 
-  local ok, err = locking_target_list(self, function(target_list)
+  local ok, err = read_locked(self, self.TARGET_LIST_LOCK, with_target_list, self, function(target_list)
     self.targets = target_list
     for _, target in ipairs(self.targets) do
-      local state_key = key_for(self.TARGET_STATE, target.ip, target.port, target.hostname)
+      local state_key = key_for(self.TARGET_STATE, target.ip, target.port, target.hostname or target.ip)
       target.status = INTERNAL_STATES[self.shm:get(state_key)]
       if not target.hostheader then
         target.hostheader = nil
@@ -3261,11 +3878,16 @@ function _M.get_target_list(name, shm_name)
     return true
   end, true)
 
+  if not ok then
+    return nil, "Error loading target list: " .. tostring(err)
+  end
+
   for _, target in ipairs(self.targets) do
-    local key = key_for(self.TARGET_LOCK, target.ip, target.port, target.hostname)
-    local ok = run_locked(self, key, function()
+    local hostname = target.hostname or target.ip
+    local key = key_for(self.TARGET_LOCK, target.ip, target.port, hostname)
+    local counter_ok = read_locked(self, key, function()
       local counter = self.shm:get(key_for(self.TARGET_COUNTER,
-        target.ip, target.port, target.hostname))
+        target.ip, target.port, hostname)) or 0
       target.counter = {
         success = ctr_get(counter, CTR_SUCCESS),
         http_failure = ctr_get(counter, CTR_HTTP),
@@ -3275,7 +3897,7 @@ function _M.get_target_list(name, shm_name)
       return true
     end)
 
-    if not ok then
+    if not counter_ok then
       target.counter = {
         success = 0,
         http_failure = 0,
@@ -3283,10 +3905,6 @@ function _M.get_target_list(name, shm_name)
         timeout_failure = 0,
       }
     end
-  end
-
-  if not ok then
-    return nil, "Error loading target list: " .. err
   end
 
   return self.targets

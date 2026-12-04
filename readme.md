@@ -76,7 +76,10 @@ This library supports performing active and passive health checks on arbitrary h
 Control of the library happens via its programmatic API. Consumption of its events
 happens via the [lua-resty-worker-events](https://github.com/Kong/lua-resty-worker-events) library.
 
-Targets are added using `checker:add_target(host, port)`.
+Targets are added using `checker:add_target(host, port)` or reconciled in one
+locked batch with `checker:set_targets(targets)`. Active and passive check
+settings on a running checker can be updated in place with
+`checker:update_checks(checks)` while keeping accumulated target statuses.
 Changes in status ("healthy" or "unhealthy") are broadcasted via worker-events.
 
 Active checks are executed in the background based on the specified timer intervals.
@@ -150,8 +153,9 @@ whose versions it covers and preserves newer targets. At most 1,000 such
 markers are kept per checker; beyond that, another comparison is scheduled and
 older history follows the limits below.
 
-The data of an event has three more fields for this: `version`,
-`shm_version` and `shm`. Events without them, from workers that still run an
+The data of an event has additional internal fields for synchronization:
+`version`, `shm_version`, `shm`, and (when adding or reconciling a target)
+`hostheader_marker`. Events without them, from workers that still run an
 older version of this library during a reload, are applied as before.
 
 ## Sizing the shm
