@@ -31,6 +31,14 @@ our $HttpConfig = qq{
                 return ngx.exit(200)
             }
         }
+        location = /probe-host {
+            content_by_lua_block {
+                if ngx.var.http_host == "v2.example.test" then
+                    return ngx.exit(200)
+                end
+                return ngx.exit(503)
+            }
+        }
     }
 
     server {

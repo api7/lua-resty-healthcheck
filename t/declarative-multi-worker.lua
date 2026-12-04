@@ -58,6 +58,10 @@ local function run_worker(we, events_module)
             healthy = { interval = 0 },
             unhealthy = { interval = 0 },
           },
+          passive = {
+            type = "http",
+            unhealthy = { http_statuses = { 500 }, http_failures = 3 },
+          },
         },
       }))
 
@@ -141,8 +145,20 @@ local function run_worker(we, events_module)
       end, "list restored")
       arrive("eviction_checked")
 
-      -- Worker 0 removes 33333; worker 1 calls set_targets BEFORE polling
-      -- events and must retire 33333 locally with zero shm writes or warnings.
+      -- Drive 33333 to mostly_healthy (1/3), then let worker 0 remove 33333.
+      -- Worker 1 reports another passive 500 before polling (leaving a stray
+      -- TARGET_COUNTER while state_key is nil) and calls set_targets: it must
+      -- clean the stray counter and retire 33333 locally without warn logs.
+      if wid == 0 then
+        assert(c:report_http_status(ip, 33333, ip, 500, "passive"))
+        assert(sync:set("v3_mostly_healthy", true))
+      end
+      wait_for(function()
+        we.poll()
+        return sync:get("v3_mostly_healthy")
+      end, "33333 mostly_healthy")
+      arrive("v3_ready")
+
       local v3_targets = {
         { ip = ip, port = 11111, is_healthy = true, hostheader = "new.local" },
         { ip = ip, port = 22222, is_healthy = true },
@@ -154,10 +170,10 @@ local function run_worker(we, events_module)
         while not sync:get("v3_written") do
           ngx.sleep(0.002)
         end
-        local writes = count_writes(c, function()
-          return c:set_targets(v3_targets)
-        end)
-        assert(writes == 0, "expected zero shm writes on worker 1 removal, got writes=" .. writes)
+        assert(c:report_http_status(ip, 33333, ip, 500, "passive"))
+        assert(c:set_targets(v3_targets))
+        assert(ngx.shared.test_shm:get(c.TARGET_COUNTER .. ":" .. ip .. ":33333:" .. ip) == nil,
+               "stray passive counter was not cleaned on local retirement")
         assert(c:get_target_status(ip, 33333) == nil, "worker 1 did not retire 33333")
         assert(sync:set("v3_w1_done", true))
       end

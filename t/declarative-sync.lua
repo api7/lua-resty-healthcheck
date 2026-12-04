@@ -202,11 +202,23 @@ local function run(new_checker, we, op)
     local bad_inputs = {
       "not-a-table",
       { "not-an-entry-table" },
+      { { ip = ngx.null, port = 11111 } },
+      { { ip = "", port = 11111 } },
+      { { ip = "127.0.0.1\r\n", port = 11111 } },
+      { { ip = ip, port = 0 / 0 } },
+      { { ip = ip, port = math.huge } },
+      { { ip = ip, port = 0 } },
+      { { ip = ip, port = 65536 } },
+      { { ip = ip, port = 80.5 } },
       { { ip = ip, port = 11111, hostname = 123 } },
       { { ip = ip, port = 11111, hostname = ngx.null } },
+      { { ip = ip, port = 11111, hostname = "" } },
+      { { ip = ip, port = 11111, hostname = "bad.local\r\nX-Injected: 1" } },
       { { ip = ip, port = 11111, hostheader = 123 } },
       { { ip = ip, port = 11111, hostheader = true } },
       { { ip = ip, port = 11111, hostheader = ngx.null } },
+      { { ip = ip, port = 11111, hostheader = "" } },
+      { { ip = ip, port = 11111, hostheader = "bad.local\r\nX-Injected: 1" } },
       { { ip = ip, port = 11111, is_healthy = "yes" } },
       { { ip = ip, port = 11111, is_healthy = ngx.null } },
     }
@@ -307,6 +319,17 @@ local function run(new_checker, we, op)
     healthcheck._reconcile()
     assert(peer:get_target_status(ip, 22222) == false, "peer did not reconcile restored list")
 
+    -- Evict TARGET_LIST again and restore an empty list from a fresh peer:
+    -- version must bump so existing workers reconcile and drop removed targets.
+    raw:delete(c.TARGET_LIST)
+    local empty_peer = new_checker()
+    ver_before = assert(raw:get(c.TARGET_VERSION))
+    assert(empty_peer:set_targets({}))
+    assert(raw:get(c.TARGET_VERSION) > ver_before, "restoring empty evicted list did not bump version")
+    ngx.sleep(0.01)
+    healthcheck._reconcile()
+    assert(c:get_target_status(ip, 22222) == nil, "c did not reconcile empty restored list")
+
     ngx.say("evicted recovery ok")
     return
   end
@@ -371,7 +394,20 @@ local function run(new_checker, we, op)
     flush_events(we)
 
     -- Invalid update_checks inputs raise structured errors and leave checks intact.
-    for _, bad in ipairs({ "not-a-table", { active = "bad" }, { active = { timeout = -1 } } }) do
+    local bad_checks = {
+      "not-a-table",
+      { active = "bad" },
+      { active = { timeout = -1 } },
+      { active = { https_sni = ngx.null } },
+      { active = { https_sni = 123 } },
+      { active = { http_method = "GET /evil" } },
+      { active = { http_path = "/bad\r\nX-Evil: 1" } },
+      { active = { req_headers = { "X-Bad: a\r\nX-Evil: b" } } },
+      { active = { req_headers = { ["X-Bad\r\n"] = "v" } } },
+      { active = { req_headers = { ["X-Ok"] = "v\r\nX-Evil: 1" } } },
+    }
+    assert(not pcall(c.update_checks, c, nil), "expected nil update_checks input to fail")
+    for _, bad in ipairs(bad_checks) do
       local pok = pcall(c.update_checks, c, bad)
       assert(not pok, "expected invalid update_checks input to fail")
     end
@@ -432,6 +468,32 @@ local function run(new_checker, we, op)
       we.poll()
       return c:get_target_status(ip, 2129) == true
     end, "empty req_headers probe did not recover 2129")
+
+    -- Wire-level verification that set_targets updating hostheader changes the
+    -- active HTTP probe's Host header on the wire.
+    assert(c:update_checks({
+      active = {
+        type = "http",
+        http_path = "/probe-host",
+        req_headers = {},
+        healthy = { interval = 0.1, http_statuses = { 200 }, successes = 1 },
+        unhealthy = { interval = 0.1, http_statuses = { 503 }, http_failures = 1 },
+      },
+    }))
+    assert(c:set_targets({
+      { ip = ip, port = 2129, is_healthy = false, hostheader = "v1.example.test" },
+    }))
+    flush_events(we)
+    ngx.sleep(0.25)
+    we.poll()
+    assert(c:get_target_status(ip, 2129) == false, "v1 Host unexpectedly succeeded")
+    assert(c:set_targets({
+      { ip = ip, port = 2129, is_healthy = false, hostheader = "v2.example.test" },
+    }))
+    wait_until(function()
+      we.poll()
+      return c:get_target_status(ip, 2129) == true
+    end, "updated hostheader was not sent on active HTTP probe")
 
     -- Disabling active intervals releases the periodic lock.
     assert(c:update_checks({
